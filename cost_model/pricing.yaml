@@ -1,0 +1,160 @@
+# ---------------------------------------------------------------------------
+# pricing.yaml — Externalized Databricks pricing assumptions
+#
+# All figures are TUNABLE ASSUMPTIONS based on publicly available Databricks
+# pricing documentation.  Replace with your negotiated contract rates.
+#
+# References (as of 2025):
+#   Databricks Pricing: https://www.databricks.com/product/pricing
+#   Delta Live Tables: https://www.databricks.com/product/delta-live-tables
+#   DBU prices vary by cloud, region, and contract tier.
+# ---------------------------------------------------------------------------
+
+# ── Storage ─────────────────────────────────────────────────────────────────
+storage:
+  # Cloud object storage (S3/ADLS/GCS) cost per GB per month.
+  # Assumption: ~$0.023/GB-month (AWS S3 standard).  TUNABLE.
+  gb_per_month_usd: 0.023
+
+# ── DBU rates (USD per DBU) ─────────────────────────────────────────────────
+# Each SKU maps to Databricks' published list price.  Enterprise agreements
+# typically carry 20–40% discounts — update accordingly.
+dbu_rates:
+  # Streaming ingest via Structured Streaming (Jobs compute – General Purpose).
+  # Assumption: $0.10/DBU (Jobs Light / General Purpose).  TUNABLE.
+  streaming_jobs_usd: 0.10
+
+  # DLT Advanced pipeline (Silver/Gold transforms).
+  # Assumption: $0.36/DBU (Delta Live Tables – Advanced).  TUNABLE.
+  dlt_advanced_usd: 0.36
+
+  # SQL Warehouse – Serverless serving tier.
+  # Assumption: $0.70/DBU (SQL Serverless).  TUNABLE.
+  sql_serverless_usd: 0.70
+
+  # Jobs compute for analytics / ML workloads (use-case pipelines).
+  # Assumption: $0.15/DBU (Jobs – General Purpose).  TUNABLE.
+  jobs_general_usd: 0.15
+
+# ── Compute assumptions ──────────────────────────────────────────────────────
+compute:
+  # Bronze ingest (streaming Structured Streaming job).
+  # DBUs consumed per million rows ingested.
+  # Assumption: single 4-core driver = ~0.5 DBU/hr; at 96M rows/day ≈ 8h
+  # of continuous streaming at prototype scale → ~4 DBU/day per 25k meters,
+  # linearly extrapolatable.  Expressed per-million-rows for portability.
+  # TUNABLE.
+  ingest_dbu_per_million_rows: 0.05
+
+  # Silver transforms (DLT Advanced pipeline, runs once per day batch or
+  # near-real-time micro-batch).
+  # DBUs consumed per million rows processed through Silver transform.
+  # Assumption: 8-core cluster, ~0.25h processing 96M rows → ~2 DBU/million.
+  # TUNABLE.
+  silver_dbu_per_million_rows: 0.12
+
+  # Gold / analytics transforms (DLT or Jobs).
+  # DBUs consumed per million rows for the four built use-cases combined.
+  # Assumption: slightly heavier (window functions, joins) → ~0.18/million.
+  # TUNABLE.
+  gold_dbu_per_million_rows: 0.18
+
+  # SQL Warehouse serving (ad-hoc queries, app dashboard refreshes).
+  # DBUs per million rows scanned (compressed Delta; selective queries).
+  # Assumption: Serverless warehouse; ~0.05 DBU / million rows scanned.
+  # TUNABLE.
+  sql_dbu_per_million_rows_scanned: 0.05
+
+# ── Storage compression / amplification factors ──────────────────────────────
+storage_factors:
+  # Raw bytes per Bronze row (JSON string).
+  # Bronze row = ~600 bytes raw JSON average (CONTRACT §3 schema).
+  # Stored as string column in Delta; with Snappy compression ~0.4 ratio.
+  # Assumption: 600 bytes/row raw, 0.40 compression → ~240 bytes/row on disk.
+  # TUNABLE.
+  bronze_bytes_per_row_raw: 600
+  bronze_compression_ratio: 0.40   # fraction retained after compression
+
+  # Silver: typed & exploded columnar Delta.
+  # Parquet/Delta columnar compression typically achieves 0.20–0.25 of raw.
+  # Assumption: 0.22.  TUNABLE.
+  silver_compression_ratio: 0.22
+
+  # Gold: aggregated / smaller tables; similar columnar efficiency.
+  # Assumption: 0.15 (fewer columns, pre-aggregated).  TUNABLE.
+  gold_compression_ratio: 0.15
+
+# ── Per-use-case incremental compute overheads ───────────────────────────────
+# These represent the ADDITIONAL daily DBU cost of enabling each use-case
+# on top of the baseline Silver/Gold pipeline.
+# Values are expressed as fractions of the baseline Gold DBU/day at 25k meters
+# and scaled linearly with meter count.
+#
+# Methodology: each use-case runs as an independent Jobs or DLT task;
+# incremental cost is estimated from algorithm complexity relative to the
+# baseline transform.  All values are TUNABLE ASSUMPTIONS.
+use_case_overheads:
+  # UC-1: Neutral Integrity Fault Detection
+  # Linear regression per meter per day; embarrassingly parallel.
+  # Overhead ≈ 0.6x baseline Gold compute.  TUNABLE.
+  neutral_integrity:
+    label: "Neutral Integrity Fault Detection"
+    compute_fraction_of_gold: 0.60
+    extra_storage_gb_per_million_rows_per_month: 0.002
+
+  # UC-2: Transformer Aggregation
+  # Group-by rollup; relatively cheap.  ~0.3x Gold.  TUNABLE.
+  transformer_aggregation:
+    label: "Transformer Aggregation"
+    compute_fraction_of_gold: 0.30
+    extra_storage_gb_per_million_rows_per_month: 0.001
+
+  # UC-3: EV / PV Detection
+  # Per-meter classification + confidence scoring.  ~0.5x Gold.  TUNABLE.
+  ev_pv_detection:
+    label: "EV / PV Detection"
+    compute_fraction_of_gold: 0.50
+    extra_storage_gb_per_million_rows_per_month: 0.002
+
+  # UC-4: Grid Topology Mapping
+  # Voltage-correlation clustering; most compute-intensive of the built cases.
+  # ~1.2x Gold.  TUNABLE.
+  grid_topology_mapping:
+    label: "Grid Topology Mapping"
+    compute_fraction_of_gold: 1.20
+    extra_storage_gb_per_million_rows_per_month: 0.005
+
+  # UC-5: Outage Detection & Restoration Verification
+  # Event-driven gap detection; moderate overhead.  ~0.4x Gold.  TUNABLE.
+  outage_detection:
+    label: "Outage Detection & Restoration Verification"
+    compute_fraction_of_gold: 0.40
+    extra_storage_gb_per_million_rows_per_month: 0.001
+
+  # UC-6: Voltage / VAR Optimization Analytics
+  # Statistical aggregation on voltage columns.  ~0.35x Gold.  TUNABLE.
+  voltage_var_optimization:
+    label: "Voltage / VAR Optimization Analytics"
+    compute_fraction_of_gold: 0.35
+    extra_storage_gb_per_million_rows_per_month: 0.001
+
+  # UC-7: Energy Theft / Non-Technical-Loss Detection
+  # Peer-comparison analytics; moderate joins.  ~0.7x Gold.  TUNABLE.
+  energy_theft_detection:
+    label: "Energy Theft / Non-Technical-Loss Detection"
+    compute_fraction_of_gold: 0.70
+    extra_storage_gb_per_million_rows_per_month: 0.003
+
+  # UC-8: Asset Health & Predictive Maintenance
+  # Feature engineering + scoring (ML inference).  ~0.9x Gold.  TUNABLE.
+  asset_health_maintenance:
+    label: "Asset Health & Predictive Maintenance"
+    compute_fraction_of_gold: 0.90
+    extra_storage_gb_per_million_rows_per_month: 0.004
+
+  # UC-9: Load Forecasting & Demand Response
+  # Time-series forecasting (e.g. ARIMA / simple ML).  ~1.0x Gold.  TUNABLE.
+  load_forecasting:
+    label: "Load Forecasting & Demand Response"
+    compute_fraction_of_gold: 1.00
+    extra_storage_gb_per_million_rows_per_month: 0.003
