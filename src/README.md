@@ -34,9 +34,35 @@ tunable signal:
 - **Neutral-integrity faults** distort the per-phase voltage↔current
   relationship (`--neutral-fault-rate`) so the regression detector has signal.
 - **Single- vs three-phase** devices emit 1- or 3-element per-phase arrays.
+  `pv_prosumer` is intentionally modeled as **single-phase** (residential
+  rooftop solar); three-phase commercial PV is out of scope for this sim.
 
 The topology is deterministic for a given `(seed, num_meters, fan-out)`, so the
 same meter always maps to the same transformer across runs.
+
+### Power sign convention
+
+`active_power_w` is the **signed net real power** at the meter:
+
+- **positive** → importing / consuming;
+- **negative** → exporting (PV back-feed onto the grid).
+
+Current, `apparent_power_va`, and `reactive_power_var` are always derived from
+the **magnitude** of the power flow, so an exporting meter still reports real
+per-phase current and a non-zero power triangle — current flows whether energy
+moves in or out. `energy_import_wh` and `energy_export_wh` are booked by
+direction from that signed flow and both stay ≥ 0 (only one is non-zero per
+interval). Silver-layer power-triangle math should use the magnitude
+relationship `apparent² = active² + reactive²` on `|active_power_w|`.
+
+### Topology bound
+
+`transformer_id` is formatted `TX-%04d` and the schema pattern is `^TX-\d{4}$`
+(max `TX-9999`). The default fan-out
+(`8 × 4 × 6 × 12 = 2304` transformers) stays well inside this. **If you scale
+the fan-out so the global transformer count exceeds 9999, widen both the
+zero-pad width in `generator.py` and the schema pattern in `schema.py`** — they
+must stay in lock-step or messages will fail validation.
 
 ### Run as a bounded batch (NDJSON to stdout or a file)
 

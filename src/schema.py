@@ -112,6 +112,9 @@ INTERVAL_MESSAGE_SCHEMA: dict[str, Any] = {
 }
 
 # Number of voltage/current phases per device type.
+# Note: pv_prosumer is intentionally modeled as single-phase -- the prototype
+# treats PV back-feed as residential rooftop solar on a single-phase service.
+# Three-phase commercial PV is out of scope for this scaled simulation.
 PHASE_COUNT: dict[str, int] = {
     "residential_single_phase": 1,
     "residential_three_phase": 3,

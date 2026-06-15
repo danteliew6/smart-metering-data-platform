@@ -82,6 +82,35 @@ def test_seeded_signals_present() -> None:
     assert neutral, "no neutral-integrity fault generated"
 
 
+def test_exporting_pv_has_nonzero_power_triangle() -> None:
+    """A net-exporting PV prosumer must still report real current + power.
+
+    Regression guard for the power-triangle bug: during export the meter must
+    NOT report zero apparent/reactive power or zero current -- current keeps
+    flowing onto the grid. active_power_w is signed (negative when exporting).
+    """
+    checked = False
+    for msg in iter_messages(SMOKE_CONFIG, max_messages=SMOKE_CONFIG.num_meters * 96):
+        flags = set(msg["quality_flags"])  # type: ignore[arg-type]
+        if "PV_EXPORT" not in flags:
+            continue
+        meas = msg["measurements"]  # type: ignore[assignment]
+        assert meas["energy_export_wh"] > 0  # type: ignore[index]
+        assert meas["energy_import_wh"] == 0  # type: ignore[index]
+        assert meas["active_power_w"] < 0, "exporting meter should have negative net active power"
+        assert meas["apparent_power_va"] > 0, "apparent power must be non-zero during export"
+        assert meas["reactive_power_var"] >= 0  # type: ignore[index]
+        assert any(c > 0 for c in meas["current_a"]), "current must flow during export"  # type: ignore[index]
+        # Power triangle holds on the magnitude: apparent^2 ~= active^2 + reactive^2.
+        active = abs(float(meas["active_power_w"]))  # type: ignore[arg-type]
+        apparent = float(meas["apparent_power_va"])  # type: ignore[arg-type]
+        reactive = float(meas["reactive_power_var"])  # type: ignore[arg-type]
+        assert abs(apparent**2 - (active**2 + reactive**2)) < max(1.0, apparent)
+        checked = True
+        break
+    assert checked, "no exporting PV prosumer found to validate"
+
+
 def test_num_meters_and_acceleration_are_config() -> None:
     """Changing config changes output -- values are not hardcoded."""
     small = GeneratorConfig(num_meters=10, seed=1)

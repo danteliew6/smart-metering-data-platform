@@ -221,39 +221,56 @@ def generate_measurement(
     config: GeneratorConfig,
     rng: random.Random,
 ) -> tuple[dict[str, object], list[str]]:
-    """Compute one interval's measurements + quality flags for a meter."""
+    """Compute one interval's measurements + quality flags for a meter.
+
+    Sign convention (documented in src/README.md): ``active_power_w`` is the
+    **signed net real power** at the meter. Positive = importing/consuming;
+    negative = exporting (PV back-feed onto the grid). Current, apparent power,
+    and reactive power are always derived from the *magnitude* of the power
+    flow, so an exporting meter still reports real current and a non-zero
+    power triangle -- current keeps flowing whether energy moves in or out.
+    """
     flags: list[str] = []
     diurnal = _diurnal_factor(ts, meter.diurnal_offset_h)
     active_w = meter.base_load_w * diurnal * rng.uniform(0.9, 1.1)
-    export_wh = 0.0
 
     # --- EV charger sites: characteristic high-current charging bursts -------
     if meter.device_type == "ev_charger_site" and rng.random() < config.ev_burst_probability:
         active_w += rng.uniform(7000.0, 22000.0)
         flags.append("HIGH_CURRENT_BURST")
 
-    # --- PV prosumers: midday back-feed -> energy_export_wh > 0 --------------
+    # --- PV prosumers: midday back-feed -> net active power can go negative --
     if meter.device_type == "pv_prosumer":
         irradiance = _solar_irradiance(ts, meter.diurnal_offset_h)
         if irradiance > config.pv_export_clip:
             pv_w = irradiance * rng.uniform(1500.0, 4000.0)
-            net_w = active_w - pv_w
-            if net_w < 0:  # exporting
-                export_wh = (-net_w) * (config.interval_seconds / 3600.0)
-                active_w = 0.0
+            # Net real power = consumption minus on-site generation. When this
+            # is negative the meter is back-feeding; we keep active_w signed
+            # rather than zeroing it (the old bug) so the power triangle below
+            # is computed from the real export flow.
+            active_w = active_w - pv_w
+            if active_w < 0:
                 flags.append("PV_EXPORT")
-            else:
-                active_w = net_w
+
+    # Energy is booked by direction from the signed flow; both stay >= 0 per
+    # the schema (energy_import_wh / energy_export_wh have minimum 0.0).
+    hours = config.interval_seconds / 3600.0
+    import_wh = max(active_w, 0.0) * hours
+    export_wh = max(-active_w, 0.0) * hours
+
+    # Magnitude of the power flow drives current and the power triangle,
+    # independent of direction.
+    flow_w = abs(active_w)
 
     # --- Per-phase voltage / current -----------------------------------------
     base_v = NOMINAL_VOLTAGE_V + rng.gauss(0.0, 1.2)
     voltage_v: list[float] = []
     current_a: list[float] = []
-    per_phase_w = active_w / meter.num_phases if meter.num_phases else active_w
+    per_phase_flow_w = flow_w / meter.num_phases if meter.num_phases else flow_w
     for phase in range(meter.num_phases):
         v = base_v + rng.gauss(0.0, 0.6) - phase * 0.3
-        # I = P / V (per phase). Guard against divide-by-zero.
-        i = per_phase_w / v if v > 1.0 else 0.0
+        # |I| = |P| / V (per phase). Guard against divide-by-zero.
+        i = per_phase_flow_w / v if v > 1.0 else 0.0
 
         # --- Neutral-integrity fault: distort the V~I relationship so the
         #     downstream linear-regression detector has anomalous slope. ------
@@ -275,11 +292,10 @@ def generate_measurement(
     if not flags:
         flags.append("VALID")
 
-    # --- Derived power figures ------------------------------------------------
+    # --- Derived power figures (from the flow magnitude, not net active) -----
     power_factor = round(min(1.0, max(0.80, rng.gauss(0.97, 0.02))), 3)
-    apparent_va = active_w / power_factor if power_factor > 0 else active_w
-    reactive_var = math.sqrt(max(apparent_va**2 - active_w**2, 0.0))
-    import_wh = active_w * (config.interval_seconds / 3600.0)
+    apparent_va = flow_w / power_factor if power_factor > 0 else flow_w
+    reactive_var = math.sqrt(max(apparent_va**2 - flow_w**2, 0.0))
     frequency_hz = round(NOMINAL_FREQUENCY_HZ + rng.gauss(0.0, 0.02), 3)
 
     measurements: dict[str, object] = {
