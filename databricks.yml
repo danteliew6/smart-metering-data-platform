@@ -1,0 +1,31 @@
+bundle:
+  name: smart-metering-data-platform
+
+include:
+  - resources/*.yml
+
+# Pinned to the shared contract environment (CONTRACT.md §1).
+variables:
+  catalog:
+    description: Unity Catalog catalog for all smart-metering tables.
+    default: dante_classic_stable_catalog
+  schema:
+    description: Schema within the catalog.
+    default: smart_metering
+  warehouse_id:
+    description: Serverless Starter Warehouse used by downstream SQL/app.
+    default: 114b2f7bfa1273b1
+  landing_path:
+    description: Volume directory the generator streams NDJSON files into.
+    default: /Volumes/dante_classic_stable_catalog/smart_metering/landing/meter_raw
+  checkpoint_path:
+    description: Bronze ingest checkpoint location.
+    default: /Volumes/dante_classic_stable_catalog/smart_metering/checkpoints/bronze_meter_raw
+
+targets:
+  dev:
+    default: true
+    mode: development
+    workspace:
+      profile: fevm-dante-classic-stable
+      host: https://fevm-dante-classic-stable.cloud.databricks.com

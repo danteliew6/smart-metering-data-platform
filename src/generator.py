@@ -1,0 +1,489 @@
+"""Synthetic smart-meter interval-data generator (CONTRACT.md §2-§3).
+
+Emits JSON messages that match the canonical interval schema exactly. The
+generator is fully config-driven (number of meters, time-acceleration,
+topology fan-out, and the prevalence of each seeded signal) and can run either
+as a bounded batch (generate ``N`` intervals then stop) or as a continuous
+stream that writes newline-delimited JSON files for the Bronze ingest job to
+pick up.
+
+Design goals
+------------
+* **Stable topology.** Every meter is deterministically assigned a fixed
+  region -> substation -> feeder -> transformer chain derived from the config
+  seed, so repeated runs map the same meter to the same grid location. This is
+  what the Transformer Aggregation and Grid Topology Mapping use-cases rely on.
+* **Seeded, tunable signal.** PV prosumers back-feed (``energy_export_wh > 0``)
+  on a diurnal solar curve, EV-charger sites produce high-current bursts, and a
+  configurable fraction of meters carry a neutral-integrity fault that distorts
+  the voltage-vs-current relationship. Single- vs three-phase devices emit
+  1- or 3-element per-phase arrays.
+
+The module is import-safe and has no PySpark / Databricks dependency, so the
+smoke test runs it on a laptop.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import TextIO
+
+from schema import PHASE_COUNT
+
+# --- Physical constants for a 50 Hz / 230 V (single-phase nominal) grid -------
+NOMINAL_VOLTAGE_V = 230.0
+NOMINAL_FREQUENCY_HZ = 50.0
+DEFAULT_INTERVAL_SECONDS = 900  # 15-minute reads (CONTRACT.md §2)
+FIRMWARE_POOL = ("v3.1.0", "v3.2.1", "v3.2.4", "v4.0.0")
+
+# Mix of device types across the meter fleet (must sum to 1.0). Tunable via the
+# CLI only indirectly; the proportions below are the prototype defaults.
+DEVICE_MIX: dict[str, float] = {
+    "residential_single_phase": 0.60,
+    "residential_three_phase": 0.12,
+    "commercial_three_phase": 0.10,
+    "pv_prosumer": 0.13,
+    "ev_charger_site": 0.05,
+}
+
+
+@dataclass(frozen=True)
+class GeneratorConfig:
+    """All knobs that shape a generation run.
+
+    ``num_meters`` and ``time_acceleration`` are first-class config (never
+    hardcoded in the emission path) per CONTRACT.md §2.
+    """
+
+    num_meters: int = 25_000
+    # Wall-clock seconds are multiplied by this to advance the simulated clock.
+    # 1.0 = real time; 900.0 = one 15-min interval per simulated second.
+    time_acceleration: float = 900.0
+    interval_seconds: int = DEFAULT_INTERVAL_SECONDS
+    seed: int = 42
+
+    # Topology fan-out (region -> substation -> feeder -> transformer).
+    num_regions: int = 8
+    substations_per_region: int = 4
+    feeders_per_substation: int = 6
+    transformers_per_feeder: int = 12
+
+    # Prevalence of seeded signals (fractions of the fleet / of intervals).
+    neutral_fault_rate: float = 0.02  # meters carrying a neutral-integrity fault
+    ev_burst_probability: float = 0.30  # P(EV site is actively charging an interval)
+    pv_export_clip: float = 0.0  # below this irradiance, no export
+
+    # Starting point of the simulated clock. ``None`` => "now", floored to the
+    # interval boundary at run start.
+    start_time: datetime | None = None
+
+    def validate(self) -> None:
+        if self.num_meters < 1:
+            raise ValueError("num_meters must be >= 1")
+        if self.time_acceleration <= 0:
+            raise ValueError("time_acceleration must be > 0")
+        if self.interval_seconds < 1:
+            raise ValueError("interval_seconds must be >= 1")
+        if not 0.0 <= self.neutral_fault_rate <= 1.0:
+            raise ValueError("neutral_fault_rate must be in [0, 1]")
+
+
+@dataclass(frozen=True)
+class MeterSpec:
+    """Stable, per-meter attributes fixed for the lifetime of a config/seed."""
+
+    meter_id: str
+    device_type: str
+    firmware: str
+    region_id: str
+    substation_id: str
+    feeder_id: str
+    transformer_id: str
+    num_phases: int
+    base_load_w: float
+    has_neutral_fault: bool
+    # Per-meter random phase offset so diurnal curves are not all identical.
+    diurnal_offset_h: float
+
+
+@dataclass
+class Topology:
+    """Deterministic meter -> grid-hierarchy assignment."""
+
+    config: GeneratorConfig
+    meters: list[MeterSpec] = field(default_factory=list)
+
+    @classmethod
+    def build(cls, config: GeneratorConfig) -> Topology:
+        config.validate()
+        rng = random.Random(config.seed)
+        device_choices = _weighted_device_assignment(config.num_meters, rng)
+        meters: list[MeterSpec] = []
+        for idx in range(config.num_meters):
+            device_type = device_choices[idx]
+            region = idx % config.num_regions
+            substation = (idx // config.num_regions) % config.substations_per_region
+            feeder = (
+                idx // (config.num_regions * config.substations_per_region)
+            ) % config.feeders_per_substation
+            # Spread meters across transformers within the chain for realistic
+            # fan-out (many meters share a transformer).
+            transformer_local = idx % config.transformers_per_feeder
+            transformer_global = (
+                region
+                * config.substations_per_region
+                * config.feeders_per_substation
+                * config.transformers_per_feeder
+                + substation * config.feeders_per_substation * config.transformers_per_feeder
+                + feeder * config.transformers_per_feeder
+                + transformer_local
+            )
+            num_phases = PHASE_COUNT[device_type]
+            base_load = _base_load_for(device_type, rng)
+            has_fault = rng.random() < config.neutral_fault_rate
+            meters.append(
+                MeterSpec(
+                    meter_id=f"MTR-{idx:09d}",
+                    device_type=device_type,
+                    firmware=rng.choice(FIRMWARE_POOL),
+                    region_id=f"R{region:02d}",
+                    substation_id=f"SS-{substation:03d}",
+                    feeder_id=f"FDR-{feeder:03d}",
+                    transformer_id=f"TX-{transformer_global:04d}",
+                    num_phases=num_phases,
+                    base_load_w=base_load,
+                    has_neutral_fault=has_fault,
+                    diurnal_offset_h=rng.uniform(-1.5, 1.5),
+                )
+            )
+        return cls(config=config, meters=meters)
+
+
+def _weighted_device_assignment(n: int, rng: random.Random) -> list[str]:
+    """Assign device types so the fleet matches DEVICE_MIX proportions."""
+    types = list(DEVICE_MIX.keys())
+    weights = list(DEVICE_MIX.values())
+    counts = [round(w * n) for w in weights]
+    # Correct rounding drift so the counts sum to exactly n.
+    drift = n - sum(counts)
+    counts[0] += drift
+    assignment: list[str] = []
+    for dtype, count in zip(types, counts, strict=True):
+        assignment.extend([dtype] * max(count, 0))
+    assignment = assignment[:n]
+    while len(assignment) < n:  # safety for pathological rounding
+        assignment.append(types[0])
+    rng.shuffle(assignment)
+    return assignment
+
+
+def _base_load_for(device_type: str, rng: random.Random) -> float:
+    """Nominal active-power draw (W) baseline for a device type."""
+    ranges = {
+        "residential_single_phase": (150.0, 1200.0),
+        "residential_three_phase": (400.0, 3500.0),
+        "commercial_three_phase": (3000.0, 25000.0),
+        "pv_prosumer": (150.0, 1500.0),
+        "ev_charger_site": (1000.0, 7000.0),
+    }
+    lo, hi = ranges[device_type]
+    return rng.uniform(lo, hi)
+
+
+def _diurnal_factor(ts: datetime, offset_h: float) -> float:
+    """A smooth 0.3..1.0 daily demand multiplier peaking in the evening."""
+    hour = ts.hour + ts.minute / 60.0 + offset_h
+    # Evening peak around 19:00; gentle overnight trough.
+    return 0.65 + 0.35 * math.sin((hour - 9.0) / 24.0 * 2.0 * math.pi)
+
+
+def _solar_irradiance(ts: datetime, offset_h: float) -> float:
+    """0..1 solar curve, zero at night, peaking near local noon."""
+    hour = ts.hour + ts.minute / 60.0 + offset_h
+    if hour < 6.0 or hour > 18.0:
+        return 0.0
+    return max(0.0, math.sin((hour - 6.0) / 12.0 * math.pi))
+
+
+def generate_measurement(
+    meter: MeterSpec,
+    ts: datetime,
+    config: GeneratorConfig,
+    rng: random.Random,
+) -> tuple[dict[str, object], list[str]]:
+    """Compute one interval's measurements + quality flags for a meter."""
+    flags: list[str] = []
+    diurnal = _diurnal_factor(ts, meter.diurnal_offset_h)
+    active_w = meter.base_load_w * diurnal * rng.uniform(0.9, 1.1)
+    export_wh = 0.0
+
+    # --- EV charger sites: characteristic high-current charging bursts -------
+    if meter.device_type == "ev_charger_site" and rng.random() < config.ev_burst_probability:
+        active_w += rng.uniform(7000.0, 22000.0)
+        flags.append("HIGH_CURRENT_BURST")
+
+    # --- PV prosumers: midday back-feed -> energy_export_wh > 0 --------------
+    if meter.device_type == "pv_prosumer":
+        irradiance = _solar_irradiance(ts, meter.diurnal_offset_h)
+        if irradiance > config.pv_export_clip:
+            pv_w = irradiance * rng.uniform(1500.0, 4000.0)
+            net_w = active_w - pv_w
+            if net_w < 0:  # exporting
+                export_wh = (-net_w) * (config.interval_seconds / 3600.0)
+                active_w = 0.0
+                flags.append("PV_EXPORT")
+            else:
+                active_w = net_w
+
+    # --- Per-phase voltage / current -----------------------------------------
+    base_v = NOMINAL_VOLTAGE_V + rng.gauss(0.0, 1.2)
+    voltage_v: list[float] = []
+    current_a: list[float] = []
+    per_phase_w = active_w / meter.num_phases if meter.num_phases else active_w
+    for phase in range(meter.num_phases):
+        v = base_v + rng.gauss(0.0, 0.6) - phase * 0.3
+        # I = P / V (per phase). Guard against divide-by-zero.
+        i = per_phase_w / v if v > 1.0 else 0.0
+
+        # --- Neutral-integrity fault: distort the V~I relationship so the
+        #     downstream linear-regression detector has anomalous slope. ------
+        if meter.has_neutral_fault:
+            distortion = 1.0 + 0.12 * math.sin(ts.timestamp() / 3600.0 + phase)
+            v *= distortion
+            i *= 1.0 / distortion + rng.gauss(0.0, 0.4)
+            i = max(i, 0.0)
+
+        voltage_v.append(round(v, 2))
+        current_a.append(round(i, 3))
+
+    if meter.has_neutral_fault and "NEUTRAL_INTEGRITY_SUSPECT" not in flags:
+        flags.append("NEUTRAL_INTEGRITY_SUSPECT")
+
+    if any(v < 207.0 or v > 253.0 for v in voltage_v):  # +/-10% of 230 V
+        flags.append("VOLTAGE_OUT_OF_RANGE")
+
+    if not flags:
+        flags.append("VALID")
+
+    # --- Derived power figures ------------------------------------------------
+    power_factor = round(min(1.0, max(0.80, rng.gauss(0.97, 0.02))), 3)
+    apparent_va = active_w / power_factor if power_factor > 0 else active_w
+    reactive_var = math.sqrt(max(apparent_va**2 - active_w**2, 0.0))
+    import_wh = active_w * (config.interval_seconds / 3600.0)
+    frequency_hz = round(NOMINAL_FREQUENCY_HZ + rng.gauss(0.0, 0.02), 3)
+
+    measurements: dict[str, object] = {
+        "voltage_v": voltage_v,
+        "current_a": current_a,
+        "active_power_w": round(active_w, 1),
+        "reactive_power_var": round(reactive_var, 1),
+        "apparent_power_va": round(apparent_va, 1),
+        "power_factor": power_factor,
+        "frequency_hz": frequency_hz,
+        "energy_import_wh": round(import_wh, 1),
+        "energy_export_wh": round(export_wh, 1),
+    }
+    return measurements, flags
+
+
+def build_message(
+    meter: MeterSpec,
+    ts: datetime,
+    config: GeneratorConfig,
+    rng: random.Random,
+) -> dict[str, object]:
+    """Assemble one CONTRACT §3 interval message for a meter at a timestamp."""
+    measurements, flags = generate_measurement(meter, ts, config, rng)
+    return {
+        "meter_id": meter.meter_id,
+        "device_type": meter.device_type,
+        "firmware": meter.firmware,
+        "region_id": meter.region_id,
+        "substation_id": meter.substation_id,
+        "transformer_id": meter.transformer_id,
+        "feeder_id": meter.feeder_id,
+        "timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "interval_seconds": config.interval_seconds,
+        "measurements": measurements,
+        "quality_flags": flags,
+        "ingest_uuid": str(uuid.uuid4()),
+    }
+
+
+def iter_messages(
+    config: GeneratorConfig,
+    max_messages: int | None = None,
+) -> Iterator[dict[str, object]]:
+    """Yield interval messages in (timestamp, meter) order.
+
+    Walks the simulated clock forward one ``interval_seconds`` step at a time,
+    emitting one message per meter per step. Stops after ``max_messages`` if
+    given, otherwise runs forever (continuous stream).
+    """
+    topology = Topology.build(config)
+    rng = random.Random(config.seed + 1)
+    start = config.start_time or _floor_to_interval(
+        datetime.now(timezone.utc), config.interval_seconds
+    )
+    emitted = 0
+    step = 0
+    while True:
+        ts = start + timedelta(seconds=config.interval_seconds * step)
+        for meter in topology.meters:
+            yield build_message(meter, ts, config, rng)
+            emitted += 1
+            if max_messages is not None and emitted >= max_messages:
+                return
+        step += 1
+
+
+def _floor_to_interval(ts: datetime, interval_seconds: int) -> datetime:
+    epoch = int(ts.timestamp())
+    floored = epoch - (epoch % interval_seconds)
+    return datetime.fromtimestamp(floored, tz=timezone.utc)
+
+
+# --- Sinks -------------------------------------------------------------------
+
+
+def run_batch(config: GeneratorConfig, num_intervals: int, out: TextIO) -> int:
+    """Generate ``num_intervals`` full clock steps, NDJSON to ``out``.
+
+    Returns the number of messages written.
+    """
+    max_messages = num_intervals * config.num_meters
+    count = 0
+    for msg in iter_messages(config, max_messages=max_messages):
+        out.write(json.dumps(msg) + "\n")
+        count += 1
+    return count
+
+
+def run_stream(
+    config: GeneratorConfig,
+    output_dir: Path,
+    max_intervals: int | None = None,
+    rotate_seconds: float = 5.0,
+) -> None:
+    """Continuously emit NDJSON files into ``output_dir`` for Bronze ingest.
+
+    Each simulated interval is written to its own ``part-*.json`` file (atomic
+    rename) so the Spark file-source stream picks up whole files only. The
+    real-world delay between intervals is ``interval_seconds /
+    time_acceleration`` so the run honours the configured clock acceleration.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    topology = Topology.build(config)
+    rng = random.Random(config.seed + 1)
+    start = config.start_time or _floor_to_interval(
+        datetime.now(timezone.utc), config.interval_seconds
+    )
+    real_delay = config.interval_seconds / config.time_acceleration
+    step = 0
+    while max_intervals is None or step < max_intervals:
+        ts = start + timedelta(seconds=config.interval_seconds * step)
+        tmp = output_dir / f".part-{step:08d}.json.tmp"
+        final = output_dir / f"part-{step:08d}.json"
+        with tmp.open("w") as fh:
+            for meter in topology.meters:
+                fh.write(json.dumps(build_message(meter, ts, config, rng)) + "\n")
+        tmp.rename(final)
+        step += 1
+        if max_intervals is None or step < max_intervals:
+            time.sleep(max(real_delay, 0.0))
+
+
+# --- CLI ---------------------------------------------------------------------
+
+
+def _build_config_from_args(args: argparse.Namespace) -> GeneratorConfig:
+    start = (
+        datetime.fromisoformat(args.start_time).replace(tzinfo=timezone.utc)
+        if args.start_time
+        else None
+    )
+    return GeneratorConfig(
+        num_meters=args.num_meters,
+        time_acceleration=args.time_acceleration,
+        interval_seconds=args.interval_seconds,
+        seed=args.seed,
+        neutral_fault_rate=args.neutral_fault_rate,
+        ev_burst_probability=args.ev_burst_probability,
+        start_time=start,
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--num-meters", type=int, default=25_000)
+    parser.add_argument("--time-acceleration", type=float, default=900.0)
+    parser.add_argument("--interval-seconds", type=int, default=DEFAULT_INTERVAL_SECONDS)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--neutral-fault-rate", type=float, default=0.02)
+    parser.add_argument("--ev-burst-probability", type=float, default=0.30)
+    parser.add_argument(
+        "--start-time",
+        type=str,
+        default=None,
+        help="ISO-8601 UTC start, e.g. 2026-06-16T00:00:00 (default: now)",
+    )
+
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    batch = sub.add_parser("batch", help="Generate N intervals of NDJSON then stop")
+    batch.add_argument("--num-intervals", type=int, default=1)
+    batch.add_argument(
+        "--out",
+        type=str,
+        default="-",
+        help="Output file path, or '-' for stdout (default)",
+    )
+
+    stream = sub.add_parser("stream", help="Continuously write NDJSON files")
+    stream.add_argument("--output-dir", type=str, required=True)
+    stream.add_argument(
+        "--max-intervals",
+        type=int,
+        default=None,
+        help="Stop after this many intervals (default: run forever)",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    config = _build_config_from_args(args)
+
+    if args.mode == "batch":
+        if args.out == "-":
+            written = run_batch(config, args.num_intervals, sys.stdout)
+        else:
+            with open(args.out, "w") as fh:
+                written = run_batch(config, args.num_intervals, fh)
+            print(f"Wrote {written} messages to {args.out}", file=sys.stderr)
+        return 0
+
+    if args.mode == "stream":
+        run_stream(
+            config,
+            Path(args.output_dir),
+            max_intervals=args.max_intervals,
+        )
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

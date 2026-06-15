@@ -1,0 +1,63 @@
+# Asset Bundle fragment for the generator + Bronze ingest components.
+#
+# Two pieces (CONTRACT.md §3-§4):
+#   * volumes for the NDJSON landing dir and the stream checkpoint,
+#   * a job whose continuous Bronze ingest task reads the landing volume and
+#     appends to bronze_meter_raw, plus a generator task that streams synthetic
+#     interval files into that same landing volume.
+resources:
+  volumes:
+    smart_metering_landing:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
+      name: landing
+      volume_type: MANAGED
+    smart_metering_checkpoints:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
+      name: checkpoints
+      volume_type: MANAGED
+
+  jobs:
+    smart_metering_generator_ingest:
+      name: "[${bundle.target}] smart-metering generator + bronze ingest"
+      tasks:
+        # Continuous Bronze ingest: file-source stream -> bronze_meter_raw.
+        - task_key: bronze_ingest
+          spark_python_task:
+            python_file: ../src/ingest_bronze.py
+            parameters:
+              - "--source-path"
+              - "${var.landing_path}"
+              - "--checkpoint-path"
+              - "${var.checkpoint_path}"
+              - "--target-table"
+              - "${var.catalog}.${var.schema}.bronze_meter_raw"
+              - "--trigger"
+              - "30 seconds"
+          new_cluster:
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "m5d.large"
+            # Fixed-size cluster: never autoscale a streaming workload.
+            num_workers: 2
+
+        # Synthetic generator streaming NDJSON into the landing volume. Bounded
+        # to 96 intervals (one simulated day) so the job terminates cleanly;
+        # drop --max-intervals for an unbounded live sim.
+        - task_key: generate_stream
+          spark_python_task:
+            python_file: ../src/generator.py
+            parameters:
+              - "--num-meters"
+              - "25000"
+              - "--time-acceleration"
+              - "900"
+              - "stream"
+              - "--output-dir"
+              - "${var.landing_path}"
+              - "--max-intervals"
+              - "96"
+          new_cluster:
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "m5d.large"
+            num_workers: 1
