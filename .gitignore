@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+*.egg-info/
+dist/
+build/
+.databricks/
+.worktrees/
+.polly/
+node_modules/
+.DS_Store
