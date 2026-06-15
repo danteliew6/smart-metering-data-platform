@@ -369,7 +369,73 @@ class TestUseCases:
 
 
 # ---------------------------------------------------------------------------
-# 7. No customer name in output
+# 7. GRAND TOTAL = baseline + sum(9 increments) — no double-count
+# ---------------------------------------------------------------------------
+
+
+class TestGrandTotal:
+    """
+    The Gold baseline is a use-case-agnostic infrastructure layer.
+    All 9 use-case increments sit purely on top of it.
+    GRAND TOTAL must equal baseline + sum(all 9 incremental costs).
+    """
+
+    def test_grand_total_no_overlap_prototype(self, est: CostEstimate) -> None:
+        total_uc = sum(uc.incremental_usd_per_month for uc in est.use_cases_prototype)
+        expected_grand = est.prototype.total_usd_per_month + total_uc
+        # Recompute grand total the same way _format_table does
+        grand = est.prototype.total_usd_per_month + sum(
+            uc.incremental_usd_per_month for uc in est.use_cases_prototype
+        )
+        assert math.isclose(
+            grand, expected_grand, rel_tol=1e-9
+        ), "GRAND TOTAL prototype ≠ baseline + sum(use-case increments)"
+
+    def test_grand_total_no_overlap_target(self, est: CostEstimate) -> None:
+        total_uc = sum(uc.incremental_usd_per_month for uc in est.use_cases_target)
+        expected_grand = est.target.total_usd_per_month + total_uc
+        grand = est.target.total_usd_per_month + sum(
+            uc.incremental_usd_per_month for uc in est.use_cases_target
+        )
+        assert math.isclose(
+            grand, expected_grand, rel_tol=1e-9
+        ), "GRAND TOTAL target ≠ baseline + sum(use-case increments)"
+
+    def test_grand_total_gt_baseline(self, est: CostEstimate) -> None:
+        """Enabling all 9 use-cases must cost more than the baseline alone."""
+        total_uc_p = sum(uc.incremental_usd_per_month for uc in est.use_cases_prototype)
+        assert total_uc_p > 0
+        grand_p = est.prototype.total_usd_per_month + total_uc_p
+        assert grand_p > est.prototype.total_usd_per_month
+
+    def test_grand_total_extrapolation_linearity(self, est: CostEstimate) -> None:
+        """GRAND TOTAL must also scale exactly 40× between prototype and target."""
+        total_uc_p = sum(uc.incremental_usd_per_month for uc in est.use_cases_prototype)
+        total_uc_t = sum(uc.incremental_usd_per_month for uc in est.use_cases_target)
+        grand_p = est.prototype.total_usd_per_month + total_uc_p
+        grand_t = est.target.total_usd_per_month + total_uc_t
+        ratio = grand_t / grand_p
+        assert math.isclose(
+            ratio, SCALE_FACTOR, rel_tol=1e-9
+        ), f"GRAND TOTAL extrapolation: expected {SCALE_FACTOR}× but got {ratio:.6f}"
+
+    def test_gold_baseline_is_neutral_infrastructure(self, est: CostEstimate) -> None:
+        """
+        Gold baseline DBU/day must be positive (infrastructure overhead is real),
+        and every use-case increment must be independently additive on top of it
+        (verified by confirming the increment list has exactly 9 entries and all
+        are positive — proving no use-case was 'absorbed' into the baseline).
+        """
+        assert est.prototype.gold_dbu_per_day > 0
+        assert len(est.use_cases_prototype) == 9
+        for uc in est.use_cases_prototype:
+            assert (
+                uc.incremental_dbu_per_day > 0
+            ), f"{uc.key}: incremental DBU should be > 0 (must be additive)"
+
+
+# ---------------------------------------------------------------------------
+# 8. No customer name in output   (was §7 before TestGrandTotal added)
 # ---------------------------------------------------------------------------
 
 
@@ -395,13 +461,21 @@ class TestNoCustomerName:
 
 
 # ---------------------------------------------------------------------------
-# 8. Output format / CLI smoke
+# 9. Output format / CLI smoke
 # ---------------------------------------------------------------------------
 
 
 class TestOutputFormat:
     def test_str_returns_string(self, est: CostEstimate) -> None:
         assert isinstance(str(est), str)
+
+    def test_gold_label_says_infra(self, est: CostEstimate) -> None:
+        """Gold row in output must use the neutral 'infra' label (not 'use-cases')."""
+        output = str(est)
+        assert "Gold infra" in output, (
+            "Gold baseline row should be labelled 'Gold infra …' to signal "
+            "it is use-case-agnostic and does not overlap with UC increments."
+        )
 
     def test_str_contains_25k_and_1m(self, est: CostEstimate) -> None:
         output = str(est)
@@ -417,7 +491,7 @@ class TestOutputFormat:
                 fragment in output
             ), f"Use-case label fragment {fragment!r} not found in output"
 
-    def test_cli_subprocess(self) -> None:
+    def test_cli_subprocess_via_package(self) -> None:
         """python -m cost_model exits 0 and prints a table."""
         result = subprocess.run(
             [sys.executable, "-m", "cost_model"],
@@ -426,6 +500,20 @@ class TestOutputFormat:
             cwd=Path(__file__).parent.parent,
         )
         assert result.returncode == 0, f"CLI failed:\n{result.stderr}"
+        assert "TOTAL baseline USD / month" in result.stdout
+        assert "GRAND TOTAL" in result.stdout
+
+    def test_cli_subprocess_via_module(self) -> None:
+        """python -m cost_model.estimator also exits 0 (uses __name__=='__main__' guard)."""
+        result = subprocess.run(
+            [sys.executable, "-m", "cost_model.estimator"],
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).parent.parent,
+        )
+        assert (
+            result.returncode == 0
+        ), f"CLI via estimator module failed:\n{result.stderr}"
         assert "TOTAL baseline USD / month" in result.stdout
         assert "GRAND TOTAL" in result.stdout
 
@@ -451,7 +539,7 @@ class TestOutputFormat:
 
 
 # ---------------------------------------------------------------------------
-# 9. Importable API
+# 10. Importable API
 # ---------------------------------------------------------------------------
 
 

@@ -1,11 +1,13 @@
 """
-Entry-point for ``python -m cost_model`` and ``python -m cost_model.estimator``.
+Entry-point for ``python -m cost_model``.
 
-Running ``python -m cost_model.estimator`` invokes this file because Python
-sets __name__ == '__main__' for the *package* __main__.py when using the
-package-level invocation.  The estimator module itself does NOT have a
-top-level ``if __name__ == '__main__'`` guard to avoid the double-import
-warning from runpy.
+Python executes this file when the *package* is run as a script, i.e.::
+
+    python -m cost_model [OPTIONS]
+
+For ``python -m cost_model.estimator`` Python instead executes estimator.py
+directly as ``__main__`` (this file is NOT involved in that case).  Both
+routes call the same ``_cli()`` function and produce identical output.
 """
 
 from cost_model.estimator import _cli

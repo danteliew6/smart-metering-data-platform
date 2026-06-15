@@ -7,7 +7,7 @@ Scale model (CONTRACT §2):
   - Interval         : 15 minutes ⇒ 96 reads / meter / day
 
 Medallion layers (CONTRACT §4):
-  Bronze → Silver → Gold (4 built use-cases)
+  Bronze → Silver → Gold (use-case-agnostic aggregation layer)
 
 Network-analytics use-cases (CONTRACT §5) — all 9:
   Built: 1-Neutral Integrity, 2-Transformer Aggregation, 3-EV/PV Detection,
@@ -15,13 +15,19 @@ Network-analytics use-cases (CONTRACT §5) — all 9:
   Model-only: 5-Outage Detection, 6-Voltage/VAR Optimisation, 7-Energy Theft,
               8-Asset Health, 9-Load Forecasting
 
+The Gold layer in the baseline represents the infrastructure cost of
+materialising the Gold schema (Delta writes, compaction, vacuuming) with
+NO specific analytics logic included.  All 9 use-cases are then additive
+increments on top of this neutral baseline, with no double-counting.
+
 Usage::
 
     from cost_model.estimator import estimate_costs
     result = estimate_costs()
     print(result)          # human-readable table
 
-    python -m cost_model.estimator   # CLI table
+    python -m cost_model             # CLI table (recommended)
+    python -m cost_model.estimator   # CLI table (also works)
 """
 
 from __future__ import annotations
@@ -427,14 +433,14 @@ def _format_table(est: CostEstimate) -> str:
         "",
         f"  {'Ingest DBU / day (streaming)':<38} {_fmt(p.ingest_dbu_per_day)} {_fmt(t.ingest_dbu_per_day)}",
         f"  {'Silver DBU / day (DLT)':<38} {_fmt(p.silver_dbu_per_day)} {_fmt(t.silver_dbu_per_day)}",
-        f"  {'Gold DBU / day (Jobs)':<38} {_fmt(p.gold_dbu_per_day)} {_fmt(t.gold_dbu_per_day)}",
+        f"  {'Gold infra DBU / day (Jobs)':<38} {_fmt(p.gold_dbu_per_day)} {_fmt(t.gold_dbu_per_day)}",
         f"  {'SQL serving DBU / day':<38} {_fmt(p.sql_dbu_per_day)} {_fmt(t.sql_dbu_per_day)}",
         f"  {'Total DBU / day':<38} {_fmt(p.total_dbu_per_day)} {_fmt(t.total_dbu_per_day)}",
         "",
         f"  {'Storage USD / month':<38} {_fmt(p.storage_usd_per_month)} {_fmt(t.storage_usd_per_month)}",
         f"  {'Ingest USD / month':<38} {_fmt(p.ingest_usd_per_month)} {_fmt(t.ingest_usd_per_month)}",
         f"  {'Silver (DLT) USD / month':<38} {_fmt(p.silver_usd_per_month)} {_fmt(t.silver_usd_per_month)}",
-        f"  {'Gold (Jobs) USD / month':<38} {_fmt(p.gold_usd_per_month)} {_fmt(t.gold_usd_per_month)}",
+        f"  {'Gold infra (Jobs) USD / month':<38} {_fmt(p.gold_usd_per_month)} {_fmt(t.gold_usd_per_month)}",
         f"  {'SQL serving USD / month':<38} {_fmt(p.sql_usd_per_month)} {_fmt(t.sql_usd_per_month)}",
         f"  {'TOTAL baseline USD / month':<38} {_fmt(p.total_usd_per_month)} {_fmt(t.total_usd_per_month)}",
         "",
@@ -569,6 +575,8 @@ PROTOTYPE_METERS: int = _PROTOTYPE_METERS
 TARGET_METERS: int = _TARGET_METERS
 READS_PER_METER_PER_DAY: int = _READS_PER_METER_PER_DAY
 
-# NOTE: No ``if __name__ == "__main__"`` block here.
-# Use ``python -m cost_model`` (dispatched via cost_model/__main__.py) or the
-# ``cost-estimator`` console script installed by pyproject.toml.
+if __name__ == "__main__":
+    # Supports ``python -m cost_model.estimator`` directly.
+    # ``python -m cost_model`` routes through cost_model/__main__.py instead,
+    # but both entry-points call the same _cli() function.
+    _cli()

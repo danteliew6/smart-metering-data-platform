@@ -53,10 +53,12 @@ compute:
   # TUNABLE.
   silver_dbu_per_million_rows: 0.12
 
-  # Gold / analytics transforms (DLT or Jobs).
-  # DBUs consumed per million rows for the four built use-cases combined.
-  # Assumption: slightly heavier (window functions, joins) → ~0.18/million.
-  # TUNABLE.
+  # Gold layer infrastructure (DLT or Jobs) — use-case-agnostic.
+  # Covers the overhead of materialising Gold-layer Delta tables: schema
+  # writes, compaction, vacuuming, and partition management.  No specific
+  # analytics logic is included here; every use-case is an additive increment
+  # on top of this neutral baseline (see use_case_overheads below).
+  # Assumption: ~0.18 DBU/million rows processed.  TUNABLE.
   gold_dbu_per_million_rows: 0.18
 
   # SQL Warehouse serving (ad-hoc queries, app dashboard refreshes).
@@ -86,13 +88,20 @@ storage_factors:
 
 # ── Per-use-case incremental compute overheads ───────────────────────────────
 # These represent the ADDITIONAL daily DBU cost of enabling each use-case
-# on top of the baseline Silver/Gold pipeline.
-# Values are expressed as fractions of the baseline Gold DBU/day at 25k meters
-# and scaled linearly with meter count.
+# on top of the baseline Bronze + Silver + Gold (infrastructure) pipeline.
+#
+# IMPORTANT — no double-counting:
+#   The Gold baseline (gold_dbu_per_million_rows above) covers only table
+#   infrastructure writes; it does NOT include any analytics logic.  All 9
+#   use-case entries below are therefore purely additive, with zero overlap
+#   with the baseline.  GRAND TOTAL = baseline + sum(all 9 increments).
+#
+# Values are expressed as fractions of the baseline Gold infrastructure
+# DBU/day and scaled linearly with meter count.
 #
 # Methodology: each use-case runs as an independent Jobs or DLT task;
 # incremental cost is estimated from algorithm complexity relative to the
-# baseline transform.  All values are TUNABLE ASSUMPTIONS.
+# baseline table-write overhead.  All values are TUNABLE ASSUMPTIONS.
 use_case_overheads:
   # UC-1: Neutral Integrity Fault Detection
   # Linear regression per meter per day; embarrassingly parallel.
