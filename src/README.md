@@ -36,9 +36,46 @@ tunable signal:
 - **Single- vs three-phase** devices emit 1- or 3-element per-phase arrays.
   `pv_prosumer` is intentionally modeled as **single-phase** (residential
   rooftop solar); three-phase commercial PV is out of scope for this sim.
+- **Per-transformer common-mode voltage** — every meter on the same
+  distribution transformer shares a common voltage swing (see below).
 
 The topology is deterministic for a given `(seed, num_meters, fan-out)`, so the
 same meter always maps to the same transformer across runs.
+
+### Per-transformer common-mode voltage (grid-topology signal)
+
+Real meters fed by one distribution transformer see the **same** secondary-side
+voltage move together: the transformer's aggregate load sags the shared bus in
+the evening, and slow grid-side fluctuations drift the whole bus up and down in
+lock-step. Each meter's `voltage_v` is therefore the sum of:
+
+1. a **shared, per-transformer common-mode component** (a smooth aggregate-load
+   sag plus a slow quasi-random drift built from a few low-frequency sinusoids),
+   identical for every meter on that transformer at a given interval; **plus**
+2. the meter's existing **independent** per-phase Gaussian variation.
+
+This shared term is **what makes the Grid Topology Mapping use-case (use-case 4)
+detectable on live generated data** — it infers which meters share a transformer
+by correlating their voltage time-series. Before this component existed every
+meter's voltage was drawn fully independently, so the correlation was
+noise-dominated and the clustering was only fixture-validated. With it, two
+meters on the same transformer are strongly correlated (~0.7) while two meters on
+different transformers are not (~0.2).
+
+- **Tunable magnitude.** `--transformer-common-mode-v` (config field
+  `transformer_common_mode_v`, **default `3.0` V**) sets the RMS magnitude of the
+  shared component. It is sized to dominate the independent per-phase noise
+  without pushing voltages outside the realistic ±10 % band — readings stay
+  comfortably inside **207–253 V**, so the sag/swell `VOLTAGE_OUT_OF_RANGE` logic
+  remains sensible. Set it to `0.0` to restore the legacy independent-voltage
+  behaviour.
+- **Deterministic.** The shared signal is a pure function of the interval
+  timestamp, with parameters drawn from an RNG seeded by `seed` **+ the
+  transformer's global index**. It is disjoint from the per-message emission RNG
+  (`seed + 1`), so a given `(seed, transformer)` always yields the same curve and
+  enabling/disabling the component never perturbs any other seeded signal. The
+  message **schema is unchanged** — `voltage_v` is the same field; only its
+  *values* gain the shared component.
 
 ### Power sign convention
 
