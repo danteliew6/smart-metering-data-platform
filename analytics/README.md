@@ -41,7 +41,11 @@ contract:
   `current_phase` (the transformer use-case needs the per-phase currents). The
   **power triangle** is reconciled on the *magnitude* per the generator's sign
   convention: `active_power_w` stays the **signed net** real power (negative =
-  exporting), and `apparent² = |active|² + reactive²`.
+  exporting), and `apparent² = |active|² + reactive²`. For this synthetic
+  prototype `reactive_power_var` (Q) is **always derived** from the reconciled
+  `apparent` and `|active|` rather than trusted verbatim, and `power_factor` is
+  derived from the same reconciled `|active| / apparent`, so all three legs stay
+  mutually consistent.
 - **`silver_meter_dim`** — one row per meter with the stable topology chain
   (`region → substation → feeder → transformer`); `install_date`/`lat`/`lon`
   are emitted null for later enrichment (not in the message contract).
@@ -81,8 +85,16 @@ Load rolled up per `(transformer_id, event_ts)` with overload + imbalance flags.
 | `rating_kva` | double | nameplate (supplied, else peak×1.25 estimate) |
 | `load_factor` | double | apparent kVA / rating |
 | `is_overloaded` | bool | `load_factor ≥ 0.80` |
-| `phase_imbalance_pct` | double | worst-interval `(max_phase − mean)/mean × 100` |
+| `phase_imbalance_pct` | double | worst per-meter `max │phase − mean│ / mean × 100` in the interval |
 | `is_imbalanced` | bool | imbalance ratio `≥ 0.20` |
+
+> **Limitation:** `phase_imbalance_pct` is the **worst single meter's** per-phase
+> imbalance within the (transformer, interval) group, not the imbalance of the
+> aggregate per-phase current summed across all the transformer's meters. The
+> roll-up sums total active/apparent power but does not carry per-phase current
+> sums, so true transformer-level phase imbalance is out of scope for this
+> prototype; the per-meter-worst proxy still surfaces a transformer with a badly
+> imbalanced customer.
 
 ### `gold_ev_pv_detection` — use-case 3
 
@@ -111,6 +123,7 @@ feeder-namespaced cluster id.
 | Column | Type | Meaning |
 |---|---|---|
 | `meter_id` | string | meter |
+| `feeder_id` | string | feeder the clustering was partitioned on |
 | `declared_transformer_id` | string | transformer from the topology record |
 | `inferred_cluster_id` | string | `<feeder_id>-<local cluster>` |
 | `cluster_size` | int | meters in the inferred cluster |
@@ -126,8 +139,9 @@ feeder-namespaced cluster id.
   both; healthy meters sit well under 1.0, faulted meters clear it.
 - **Transformer aggregation** — group-sum of signed active power and apparent
   power per `(transformer, interval)`; overload from apparent-kVA vs nameplate,
-  imbalance from the worst per-row `(max_phase − mean)/mean` over the
-  preserved per-phase current arrays.
+  imbalance from the worst per-meter `max │phase − mean│ / mean` over the
+  preserved per-phase current arrays (per-meter-worst, not aggregate-phase — see
+  the limitation note above).
 - **EV / PV** — PV from the fraction of net-exporting intervals; EV from a
   robust burst test (`median + 5·MAD`, floored at 6 kW) requiring ≥2 bursts, so
   a flat low residential load is never mistaken for an EV site.

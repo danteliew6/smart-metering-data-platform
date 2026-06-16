@@ -39,20 +39,22 @@ def map_topology_by_feeder(
 ) -> pd.DataFrame:
     """Run :func:`map_topology` independently per feeder and concatenate.
 
-    Cluster ids are made globally unique by prefixing the feeder id.
+    Cluster ids are made globally unique by prefixing the feeder id. The output
+    columns are exactly :data:`GOLD_GRID_TOPOLOGY_COLUMNS` (``feeder_id`` is one
+    of them, carried through from the core), so the written Gold table matches
+    the documented schema.
     """
+    cols = list(GOLD_GRID_TOPOLOGY_COLUMNS)
     if silver_pdf.empty:
-        return pd.DataFrame(columns=[*GOLD_GRID_TOPOLOGY_COLUMNS, "feeder_id"])
+        return pd.DataFrame(columns=cols)
     parts: list[pd.DataFrame] = []
     for feeder_id, grp in silver_pdf.groupby("feeder_id", sort=True):
         mapped = map_topology(grp, corr_threshold=corr_threshold)
-        mapped = mapped.copy()
-        mapped["feeder_id"] = feeder_id
         mapped["inferred_cluster_id"] = (
             str(feeder_id) + "-" + mapped["inferred_cluster_id"].astype(str)
         )
         parts.append(mapped)
-    return pd.concat(parts, ignore_index=True)
+    return pd.concat(parts, ignore_index=True)[cols]
 
 
 def run(

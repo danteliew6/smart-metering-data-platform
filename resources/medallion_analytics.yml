@@ -17,6 +17,11 @@ resources:
         # Silver: parse/type/dedup bronze_meter_raw -> silver_interval + dim.
         - task_key: build_silver
           job_cluster_key: analytics_cluster
+          # The project wheel (artifacts.analytics_wheel) puts the `analytics`
+          # package + numpy/pandas on the cluster so the `from analytics...`
+          # imports resolve. Same library on every task below.
+          libraries:
+            - whl: ../dist/*.whl
           spark_python_task:
             python_file: ../analytics/jobs/silver_interval.py
             parameters:
@@ -28,6 +33,8 @@ resources:
           depends_on:
             - task_key: build_silver
           job_cluster_key: analytics_cluster
+          libraries:
+            - whl: ../dist/*.whl
           spark_python_task:
             python_file: ../analytics/jobs/gold_neutral_integrity.py
             parameters:
@@ -39,6 +46,8 @@ resources:
           depends_on:
             - task_key: build_silver
           job_cluster_key: analytics_cluster
+          libraries:
+            - whl: ../dist/*.whl
           spark_python_task:
             python_file: ../analytics/jobs/gold_transformer_load.py
             parameters:
@@ -50,6 +59,8 @@ resources:
           depends_on:
             - task_key: build_silver
           job_cluster_key: analytics_cluster
+          libraries:
+            - whl: ../dist/*.whl
           spark_python_task:
             python_file: ../analytics/jobs/gold_ev_pv_detection.py
             parameters:
@@ -61,6 +72,8 @@ resources:
           depends_on:
             - task_key: build_silver
           job_cluster_key: analytics_cluster
+          libraries:
+            - whl: ../dist/*.whl
           spark_python_task:
             python_file: ../analytics/jobs/gold_grid_topology.py
             parameters:

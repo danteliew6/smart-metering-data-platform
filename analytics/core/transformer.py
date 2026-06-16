@@ -50,9 +50,9 @@ GOLD_TRANSFORMER_LOAD_COLUMNS: tuple[str, ...] = (
 def phase_imbalance(phase_currents: np.ndarray) -> float:
     """Max-deviation phase-imbalance ratio for one set of phase currents.
 
-    ``(max_phase - mean) / mean`` over the phases, i.e. how far the most
-    extreme phase departs from the average. Returns 0.0 for single-phase
-    (nothing to imbalance) or when the mean current is ~0.
+    ``max |phase - mean| / mean`` over the phases, i.e. how far the most
+    extreme phase departs from the average in either direction. Returns 0.0 for
+    single-phase (nothing to imbalance) or when the mean current is ~0.
     """
     arr = np.asarray(phase_currents, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -98,8 +98,13 @@ def aggregate_transformers(
     ratings_kva = ratings_kva or {}
     df = silver_interval.copy()
 
-    # Phase imbalance is computed per row from the preserved per-phase current
-    # array, then averaged into the transformer/interval group.
+    # Phase imbalance is computed per row (per meter) from the preserved
+    # per-phase current array, then reduced to the WORST (max) per-meter
+    # imbalance within each (transformer, interval) group below. NOTE: this is
+    # the worst single meter's phase imbalance, not the imbalance of the
+    # aggregate per-phase current summed across the transformer's meters -- the
+    # latter would need per-phase sums, which this roll-up does not carry. A
+    # known limitation for this prototype; documented in analytics/README.md.
     df["_imbalance"] = df["current_phase"].apply(phase_imbalance)
 
     grouped = df.groupby(["transformer_id", "event_ts"], sort=True)

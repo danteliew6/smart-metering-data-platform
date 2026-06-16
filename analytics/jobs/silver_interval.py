@@ -18,8 +18,10 @@ import pandas as pd
 
 from analytics.core.silver import (
     SILVER_INTERVAL_COLUMNS,
+    SilverParseError,
     build_meter_dim,
     dedup_intervals,
+    parse_payload,
     parse_payloads,
 )
 from analytics.jobs._common import (
@@ -30,9 +32,18 @@ from analytics.jobs._common import (
     overwrite_table,
 )
 
+# Internal columns carried out of the parse only to make the dedup ingest-order
+# deterministic; dropped before the Silver table is written.
+_INGEST_TS_COL = "_ingest_ts"
+_INGEST_UUID_COL = "_ingest_uuid"
+
 
 def _silver_spark_schema():  # type: ignore[no-untyped-def]
-    """Spark schema matching the silver_interval contract row order."""
+    """Spark schema for the parse output: contract columns + ingest-order keys.
+
+    The two trailing ``_ingest_*`` fields are internal tie-breakers for the
+    dedup window (see :func:`build_silver`) and are dropped before write.
+    """
     from pyspark.sql.types import (
         ArrayType,
         DoubleType,
@@ -40,6 +51,7 @@ def _silver_spark_schema():  # type: ignore[no-untyped-def]
         StringType,
         StructField,
         StructType,
+        TimestampType,
     )
 
     return StructType(
@@ -68,20 +80,47 @@ def _silver_spark_schema():  # type: ignore[no-untyped-def]
             StructField("quality_flags", ArrayType(StringType())),
             StructField("voltage_phase", ArrayType(DoubleType())),
             StructField("current_phase", ArrayType(DoubleType())),
+            # Internal ingest-order tie-breakers for dedup (dropped before write).
+            StructField(_INGEST_TS_COL, TimestampType()),
+            StructField(_INGEST_UUID_COL, StringType()),
         ]
     )
 
 
+_PARSE_OUTPUT_COLUMNS = (*SILVER_INTERVAL_COLUMNS, _INGEST_TS_COL, _INGEST_UUID_COL)
+
+
 def _parse_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
-    """mapInPandas function: parse a partition of raw payloads via the core."""
+    """mapInPandas function: parse a partition of raw payloads via the core.
+
+    Parses row-by-row so each parsed Silver row keeps the Bronze ingest metadata
+    (``ingest_ts``/``ingest_uuid``) of the line it came from. That metadata is
+    the ingest-order key the dedup window orders on, so the kept row is the
+    latest-arriving re-emission -- matching the core's ``keep="last"`` rather
+    than an arbitrary survivor (bad lines are skipped without misaligning it).
+    """
     for pdf in iterator:
-        payloads = pdf["raw_payload"].astype(str).tolist()
-        out = parse_payloads(payloads, skip_bad=True)
-        if out.empty:
-            out = pd.DataFrame(columns=list(SILVER_INTERVAL_COLUMNS))
+        rows: list[dict[str, object]] = []
+        for raw, ingest_ts, ingest_uuid in zip(
+            pdf["raw_payload"].astype(str),
+            pdf["ingest_ts"],
+            pdf["ingest_uuid"].astype(str),
+            strict=True,
+        ):
+            try:
+                row = parse_payload(raw)
+            except SilverParseError:
+                continue
+            row[_INGEST_TS_COL] = ingest_ts
+            row[_INGEST_UUID_COL] = ingest_uuid
+            rows.append(row)
+        if rows:
+            out = pd.DataFrame(rows)
+        else:
+            out = pd.DataFrame(columns=list(_PARSE_OUTPUT_COLUMNS))
         # event_ts is carried as an ISO string here; the Silver table casts it
         # to TIMESTAMP in build_silver (Spark parses the ISO-8601 Z form).
-        yield out[list(SILVER_INTERVAL_COLUMNS)]
+        yield out[list(_PARSE_OUTPUT_COLUMNS)]
 
 
 def build_silver(spark, bronze_table: str):  # type: ignore[no-untyped-def]
@@ -93,15 +132,23 @@ def build_silver(spark, bronze_table: str):  # type: ignore[no-untyped-def]
     from pyspark.sql.functions import col, row_number, to_timestamp
     from pyspark.sql.window import Window
 
-    bronze = spark.table(bronze_table).select("raw_payload")
+    bronze = spark.table(bronze_table).select("raw_payload", "ingest_ts", "ingest_uuid")
     parsed = bronze.mapInPandas(_parse_partition, schema=_silver_spark_schema())
 
-    # Dedup (meter_id, event_ts) keeping the last by ingest order. Bronze has no
-    # monotonic per-row order column we can rely on post-parse, so we keep an
-    # arbitrary-but-deterministic single row per key (matches core keep="last"
-    # semantics closely enough; exact tie-break is not analytically material).
-    w = Window.partitionBy("meter_id", "event_ts").orderBy(col("event_ts"))
-    deduped = parsed.withColumn("_rn", row_number().over(w)).where(col("_rn") == 1).drop("_rn")
+    # Dedup (meter_id, event_ts) keeping the LAST by ingest order, so a re-emitted
+    # / corrected interval wins over an earlier one -- the same semantics as the
+    # core's keep="last" (analytics.core.silver.dedup_intervals). All duplicates
+    # of a key share event_ts, so we order on the Bronze ingest_ts (arrival time)
+    # with ingest_uuid as a stable tie-breaker for same-millisecond arrivals, and
+    # take the most-recent row. The internal _ingest_* keys are dropped post-dedup.
+    w = Window.partitionBy("meter_id", "event_ts").orderBy(
+        col(_INGEST_TS_COL).desc(), col(_INGEST_UUID_COL).desc()
+    )
+    deduped = (
+        parsed.withColumn("_rn", row_number().over(w))
+        .where(col("_rn") == 1)
+        .drop("_rn", _INGEST_TS_COL, _INGEST_UUID_COL)
+    )
     return deduped.withColumn("event_ts", to_timestamp(col("event_ts")))
 
 
@@ -111,6 +158,33 @@ def build_silver_pandas(raw_payloads: list[str]) -> pd.DataFrame:
     Mirrors :func:`build_silver` without Spark -- parse + dedup via the core.
     """
     return dedup_intervals(parse_payloads(raw_payloads, skip_bad=True))
+
+
+def dedup_by_ingest_order(
+    parsed: pd.DataFrame,
+    ingest_ts: list,  # type: ignore[type-arg]
+    ingest_uuid: list[str],
+) -> pd.DataFrame:
+    """Spark-free reference for the dedup ordering used in :func:`build_silver`.
+
+    Keeps one row per (meter_id, event_ts), the latest by ingest order --
+    ordered on ``ingest_ts`` (Bronze arrival time) with ``ingest_uuid`` as a
+    stable tie-breaker, exactly the window in :func:`build_silver`. Lets the
+    ingest-order tie-break be unit-tested without a SparkSession (no local Spark
+    in this prototype's test env); the Spark path mirrors this rule.
+    """
+    if parsed.empty:
+        return parsed
+    df = parsed.copy()
+    df[_INGEST_TS_COL] = ingest_ts
+    df[_INGEST_UUID_COL] = ingest_uuid
+    deduped = (
+        df.sort_values([_INGEST_TS_COL, _INGEST_UUID_COL], kind="stable")
+        .drop_duplicates(subset=["meter_id", "event_ts"], keep="last")
+        .drop(columns=[_INGEST_TS_COL, _INGEST_UUID_COL])
+        .reset_index(drop=True)
+    )
+    return deduped
 
 
 def run(bronze_table: str = BRONZE_METER_RAW) -> None:

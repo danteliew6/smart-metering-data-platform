@@ -44,6 +44,7 @@ MIN_OVERLAP = 6
 
 GOLD_GRID_TOPOLOGY_COLUMNS: tuple[str, ...] = (
     "meter_id",
+    "feeder_id",
     "declared_transformer_id",
     "inferred_cluster_id",
     "cluster_size",
@@ -161,6 +162,7 @@ def map_topology(
 
     clustering = cluster_by_voltage_correlation(silver_interval, corr_threshold=corr_threshold)
     declared = silver_interval.groupby("meter_id")["transformer_id"].first().astype(str).to_dict()
+    feeder = silver_interval.groupby("meter_id")["feeder_id"].first().astype(str).to_dict()
 
     out = pd.DataFrame(
         {
@@ -168,6 +170,7 @@ def map_topology(
             "inferred_cluster_id": clustering.labels,
         }
     )
+    out["feeder_id"] = out["meter_id"].map(feeder)
     out["declared_transformer_id"] = out["meter_id"].map(declared)
 
     # Per cluster: size, dominant declared transformer, and purity.

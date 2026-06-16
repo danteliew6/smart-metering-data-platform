@@ -22,6 +22,7 @@ import pandas as pd
 
 from analytics.core.power import (
     apparent_from_active_reactive,
+    power_factor,
     reactive_from_apparent_active,
 )
 
@@ -83,10 +84,16 @@ def parse_payload(raw_payload: str) -> dict[str, Any]:
 
         # Reconcile the power triangle on the magnitude. The generator already
         # keeps these consistent, but recomputing makes Silver robust to any
-        # upstream rounding drift and fills a leg if one is absent.
+        # upstream rounding drift and fills a leg if one is absent. For this
+        # synthetic prototype Q (reactive) is ALWAYS derived from the reconciled
+        # S and |P| rather than trusted verbatim; we then derive power_factor
+        # from the same reconciled |P|/S so all three legs stay mutually
+        # consistent (rather than carrying the upstream power_factor unchanged
+        # while reactive is recomputed).
         if apparent_va <= 0.0:
             apparent_va = float(apparent_from_active_reactive(active_w, reactive_var))
         reactive_var = float(reactive_from_apparent_active(apparent_va, active_w))
+        pf = float(power_factor(active_w, apparent_va))
 
         return {
             "meter_id": str(msg["meter_id"]),
@@ -105,7 +112,7 @@ def parse_payload(raw_payload: str) -> dict[str, Any]:
             "active_power_w": active_w,
             "reactive_power_var": reactive_var,
             "apparent_power_va": apparent_va,
-            "power_factor": float(meas.get("power_factor", 0.0)),
+            "power_factor": pf,
             "frequency_hz": float(meas.get("frequency_hz", 0.0)),
             "energy_import_wh": float(meas.get("energy_import_wh", 0.0)),
             "energy_export_wh": float(meas.get("energy_export_wh", 0.0)),

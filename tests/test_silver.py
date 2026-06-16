@@ -66,6 +66,17 @@ def test_parse_payload_recomputes_reactive_on_magnitude() -> None:
     assert math.isclose(apparent**2, active**2 + reactive**2, rel_tol=1e-6)
 
 
+def test_parse_payload_derives_power_factor_from_reconciled_triangle() -> None:
+    # power_factor is recomputed from the reconciled |active|/apparent, not
+    # carried verbatim from the message, so it stays consistent with the
+    # recomputed reactive leg.
+    row = parse_payload(json.dumps(VALID_MSG))
+    active = abs(row["active_power_w"])
+    apparent = row["apparent_power_va"]
+    assert math.isclose(row["power_factor"], active / apparent, rel_tol=1e-9)
+    assert 0.0 <= row["power_factor"] <= 1.0
+
+
 def test_parse_payload_raises_on_bad_json() -> None:
     with pytest.raises(SilverParseError):
         parse_payload("{not json")
