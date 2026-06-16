@@ -20,18 +20,12 @@ dependencies = [
 # Spark is provided by the Databricks runtime in production; install locally
 # only if you want to exercise the ingest / Silver / Gold jobs end-to-end.
 spark = ["pyspark>=3.5"]
-# Analytics web application (Dash). Installable offline; the mock backend needs
-# only dash/plotly/pandas/numpy. See app/README.md.
-app = [
-    "dash>=2.16",
-    "plotly>=5.20",
-    "pandas>=2.0",
-    "numpy>=1.24",
-]
-# Real Databricks backend (live SQL Warehouse). Optional — the app defaults to
-# the offline mock backend and only imports this when DATA_BACKEND=databricks.
-databricks = [
-    "databricks-sql-connector>=3.0",
+# Supervised EV/PV classifier (analytics.ml): scikit-learn for the model, mlflow
+# for logging + Unity Catalog Model Registry. Installed on the job cluster via
+# the project wheel's extras; the pure feature/training logic only needs sklearn.
+ml = [
+    "scikit-learn>=1.3",
+    "mlflow>=2.11",
 ]
 dev = [
     "ruff>=0.5",
@@ -42,10 +36,9 @@ dev = [
     "numpy>=1.24",
     "pandas>=2.0",
     "pandas-stubs>=2.0",
-    "types-PyYAML>=6.0",
-    # app deps so the test suite can import app.* and the gates can check it
-    "dash>=2.16",
-    "plotly>=5.20",
+    # scikit-learn so the supervised-model logic tests run offline (mlflow is
+    # cluster-only and not needed for the pure training/inference unit tests).
+    "scikit-learn>=1.3",
 ]
 
 [project.scripts]
@@ -56,16 +49,7 @@ smart-metering-app = "app.main:main"
 
 [tool.setuptools]
 py-modules = ["generator", "ingest_bronze", "schema"]
-packages = [
-    "analytics",
-    "analytics.core",
-    "analytics.jobs",
-    "cost_model",
-    "app",
-    "app.data",
-    "app.pages",
-    "app.transforms",
-]
+packages = ["analytics", "analytics.core", "analytics.jobs", "analytics.ml"]
 
 [tool.setuptools.package-dir]
 "" = "src"
@@ -105,7 +89,7 @@ target-version = ["py310"]
 
 [tool.mypy]
 python_version = "3.10"
-files = ["src", "analytics/core", "cost_model", "app"]
+files = ["src", "analytics/core", "analytics/ml", "analytics/jobs"]
 ignore_missing_imports = true
 disallow_untyped_defs = false
 warn_unused_ignores = false

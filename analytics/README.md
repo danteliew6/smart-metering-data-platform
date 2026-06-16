@@ -25,6 +25,10 @@ analytics/
     gold_transformer_load.py
     gold_ev_pv_detection.py
     gold_grid_topology.py
+    gold_ev_pv_predictions.py  # ML batch inference -> gold_ev_pv_predictions
+  ml/                # supervised EV/PV classifier (sklearn + MLflow/UC)
+    features.py          # per-meter feature builder (reused by train + score)
+    train_ev_pv.py       # train RF + register to UC Model Registry
 ```
 
 ## Silver
@@ -131,6 +135,24 @@ feeder-namespaced cluster id.
 | `cluster_purity` | double | fraction of the cluster on the dominant TX |
 | `agrees_with_declared` | bool | declared TX == dominant TX |
 
+### `gold_ev_pv_predictions` — ML (supervised EV/PV classifier)
+
+Batch-inference output of the supervised model (see [ML](#ml--supervised-evpv-classifier)).
+One row per meter, written by `analytics/jobs/gold_ev_pv_predictions.py`. This
+table is the **canonical contract** the Dash app mirrors — **column order
+matters**.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `meter_id` | string | meter |
+| `device_type` | string | declared type (carried for comparison; not a model input) |
+| `pred_is_ev` | boolean | model verdict: EV charger site (`ev_proba ≥ 0.5`) |
+| `pred_is_pv` | boolean | model verdict: PV prosumer (`pv_proba ≥ 0.5`) |
+| `ev_proba` | double | P(EV), 0–1 |
+| `pv_proba` | double | P(PV), 0–1 |
+| `model_version` | string | UC Model Registry version scored |
+| `scored_ts` | timestamp | when the batch ran (cluster clock) |
+
 ## How the Gold algorithms work
 
 - **Neutral integrity** — OLS fit `V ~ a·I + b` per meter; the seeded fault
@@ -168,6 +190,54 @@ noise. That change belongs to the generator component (a separate PR against
 `src/generator.py`); per CONTRACT.md it is flagged here rather than silently
 patched on this branch. Until then, run the topology Gold job against the
 fixture-style data or a generator enhanced as above.
+
+## ML — supervised EV/PV classifier
+
+Alongside the heuristic `gold_ev_pv_detection` use-case, the `analytics/ml/`
+package trains a **supervised** EV/PV classifier and scores it in batch. The
+synthetic generator seeds `device_type` per meter and Silver carries it
+verbatim, so it is **free ground truth**: `is_ev = (device_type ==
+'ev_charger_site')`, `is_pv = (device_type == 'pv_prosumer')`.
+
+**Model.** Two binary `RandomForestClassifier`s (one for EV, one for PV) over a
+shared per-meter feature vector. The features are built by
+`analytics/ml/features.py`, which **reuses** the same export-fraction and
+high-current-burst signals as the heuristic detector (`analytics.core.ev_pv`)
+plus power/current/export distribution moments. The **identical** feature
+builder is used for training and inference, so the model is always scored on the
+features it was trained on.
+
+- **Registered model:** `dante_classic_stable_catalog.smart_metering.ev_pv_classifier`
+  (Unity Catalog Model Registry; `mlflow.set_registry_uri("databricks-uc")`).
+- **Logged to MLflow:** RF params, training-set accuracy/precision/recall per
+  target, the pyfunc model (with signature + input example).
+- **Prediction table:** `gold_ev_pv_predictions` — schema documented above. The
+  batch-inference job loads the **latest** registered version, scores every
+  meter, and overwrites the table (idempotent re-runs).
+
+> The pure feature/training/inference logic (`features.py`, `train_model`,
+> `build_predictions`) has **no** Spark/MLflow imports and is unit-tested
+> offline (`tests/test_ml_*.py`). The Spark read, MLflow logging, UC
+> registration, and model load are import-guarded inside the job `run()`
+> functions and only execute on a cluster.
+
+### Running the ML pipeline
+
+```bash
+# train -> register a new version, then batch-score the latest version
+databricks bundle run smart_metering_medallion_analytics -t dev
+```
+
+Or invoke the two tasks directly (both depend on `build_silver`; `score_ev_pv`
+depends on `train_ev_pv`):
+
+```bash
+python -m analytics.ml.train_ev_pv --silver-table <catalog>.<schema>.silver_interval
+python -m analytics.jobs.gold_ev_pv_predictions --silver-table <catalog>.<schema>.silver_interval
+```
+
+`train_ev_pv` prints the MLflow run id and the registered model version;
+`gold_ev_pv_predictions` writes `gold_ev_pv_predictions`.
 
 ## Running
 

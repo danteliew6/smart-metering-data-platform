@@ -1,0 +1,167 @@
+"""Gold job: gold_ev_pv_predictions -- batch inference of the EV/PV classifier.
+
+Loads the supervised model registered by :mod:`analytics.ml.train_ev_pv` from
+the Unity Catalog Model Registry (latest version), builds the **same** per-meter
+features used in training (:mod:`analytics.ml.features`), scores every meter, and
+writes the predictions to the ``gold_ev_pv_predictions`` Delta table for the app.
+
+Output schema (column order is the app-facing contract):
+
+    meter_id STRING, device_type STRING, pred_is_ev BOOLEAN, pred_is_pv BOOLEAN,
+    ev_proba DOUBLE, pv_proba DOUBLE, model_version STRING, scored_ts TIMESTAMP
+
+The frame-assembly (:func:`build_predictions`) is pure pandas so it is unit-test
+-able offline; the model load, Spark read, and Delta write live in :func:`run`,
+which imports mlflow/pyspark lazily.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+
+import pandas as pd
+
+from analytics.jobs._common import (
+    GOLD_EV_PV_PREDICTIONS,
+    SILVER_INTERVAL,
+    get_or_create_spark,
+    overwrite_table,
+)
+from analytics.ml.features import NEEDED_COLUMNS, build_features, feature_matrix
+from analytics.ml.train_ev_pv import REGISTERED_MODEL_NAME
+
+# App-facing output schema -- order matters (mirrored by the Dash app).
+PREDICTIONS_COLUMNS: tuple[str, ...] = (
+    "meter_id",
+    "device_type",
+    "pred_is_ev",
+    "pred_is_pv",
+    "ev_proba",
+    "pv_proba",
+    "model_version",
+    "scored_ts",
+)
+
+
+def build_predictions(
+    features: pd.DataFrame,
+    preds: pd.DataFrame,
+    *,
+    model_version: str,
+    scored_ts: dt.datetime,
+) -> pd.DataFrame:
+    """Assemble the ``gold_ev_pv_predictions`` payload from features + preds.
+
+    ``preds`` carries ``pred_is_ev``/``pred_is_pv``/``ev_proba``/``pv_proba``
+    (the model output, row-aligned with ``features``). Returns a frame with
+    exactly :data:`PREDICTIONS_COLUMNS` in order. Pure pandas (no Spark/MLflow).
+    """
+    if features.empty:
+        return pd.DataFrame(columns=list(PREDICTIONS_COLUMNS))
+    out = pd.DataFrame(
+        {
+            "meter_id": features["meter_id"].astype(str).to_numpy(),
+            "device_type": features["device_type"].astype(str).to_numpy(),
+            "pred_is_ev": preds["pred_is_ev"].astype(bool).to_numpy(),
+            "pred_is_pv": preds["pred_is_pv"].astype(bool).to_numpy(),
+            "ev_proba": preds["ev_proba"].astype(float).to_numpy(),
+            "pv_proba": preds["pv_proba"].astype(float).to_numpy(),
+            "model_version": str(model_version),
+            "scored_ts": pd.Timestamp(scored_ts),
+        }
+    )
+    return out[list(PREDICTIONS_COLUMNS)]
+
+
+def _predictions_spark_schema():  # type: ignore[no-untyped-def]
+    """Explicit Spark schema pinning the app-facing column order + types."""
+    from pyspark.sql.types import (
+        BooleanType,
+        DoubleType,
+        StringType,
+        StructField,
+        StructType,
+        TimestampType,
+    )
+
+    return StructType(
+        [
+            StructField("meter_id", StringType()),
+            StructField("device_type", StringType()),
+            StructField("pred_is_ev", BooleanType()),
+            StructField("pred_is_pv", BooleanType()),
+            StructField("ev_proba", DoubleType()),
+            StructField("pv_proba", DoubleType()),
+            StructField("model_version", StringType()),
+            StructField("scored_ts", TimestampType()),
+        ]
+    )
+
+
+def _load_latest_model(model_name: str):  # type: ignore[no-untyped-def]
+    """Load the latest registered version of the UC model; return (model, version)."""
+    import mlflow
+    from mlflow.tracking import MlflowClient
+
+    mlflow.set_registry_uri("databricks-uc")
+    client = MlflowClient(registry_uri="databricks-uc")
+    versions = client.search_model_versions(f"name = '{model_name}'")
+    if not versions:
+        raise ValueError(f"No registered versions found for model {model_name}.")
+    latest = max(versions, key=lambda mv: int(mv.version))
+    model = mlflow.pyfunc.load_model(f"models:/{model_name}/{latest.version}")
+    return model, str(latest.version)
+
+
+def run(
+    silver_table: str = SILVER_INTERVAL,
+    *,
+    model_name: str = REGISTERED_MODEL_NAME,
+) -> None:
+    """Load the UC model, score Silver, and overwrite gold_ev_pv_predictions."""
+    from pyspark.sql.functions import current_timestamp
+
+    spark = get_or_create_spark("gold_ev_pv_predictions")
+    model, model_version = _load_latest_model(model_name)
+
+    pdf = spark.table(silver_table).select(*NEEDED_COLUMNS).toPandas()
+    features = build_features(pdf)
+    if features.empty:
+        empty = spark.createDataFrame([], schema=_predictions_spark_schema())
+        overwrite_table(empty, GOLD_EV_PV_PREDICTIONS)
+        return
+
+    preds = model.predict(feature_matrix(features))
+    preds = pd.DataFrame(preds).reset_index(drop=True)
+
+    # scored_ts is stamped authoritatively in Spark (cluster clock), so the pure
+    # pandas assembly uses a placeholder that the overwrite below replaces.
+    payload = build_predictions(
+        features,
+        preds,
+        model_version=model_version,
+        scored_ts=dt.datetime(1970, 1, 1),
+    ).drop(columns=["scored_ts"])
+
+    sdf = spark.createDataFrame(payload)
+    sdf = sdf.withColumn("scored_ts", current_timestamp())
+    sdf = sdf.select(*PREDICTIONS_COLUMNS)
+    overwrite_table(sdf, GOLD_EV_PV_PREDICTIONS)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--silver-table", default=SILVER_INTERVAL)
+    parser.add_argument("--model-name", default=REGISTERED_MODEL_NAME)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    run(silver_table=args.silver_table, model_name=args.model_name)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
