@@ -1,0 +1,40 @@
+# Asset Bundle fragment for the daily cost-attribution snapshot job.
+#
+# system.billing is NOT real-time (usage rows lag hours / up to a day), so the
+# app cannot query it live for "yesterday's cost per use_case". This job prices
+# the prior day's tagged usage and UPSERTs it into the gold_cost_attribution_daily
+# Delta table the app reads (see analytics/jobs/cost_snapshot.py and
+# cost_attribution/README.md).
+#
+# It depends on nothing else and is PAUSED by default -- enable the schedule
+# only when the billing tables are wired up in the workspace. The single task
+# runs on its own small task-scoped classic cluster, tagged like every other
+# smart-metering workload (layer: serving, use_case: _cost_ops) so the snapshot
+# job's own DBUs are themselves attributable.
+resources:
+  jobs:
+    smart_metering_cost_snapshot:
+      name: "[${bundle.target}] smart-metering daily cost snapshot"
+      tags:
+        project: smart-metering
+      # 06:17 every day, server timezone. PAUSED so it never auto-runs until the
+      # user explicitly enables it.
+      schedule:
+        quartz_cron_expression: "0 17 6 * * ?"
+        timezone_id: "UTC"
+        pause_status: PAUSED
+      tasks:
+        - task_key: cost_snapshot
+          libraries:
+            - whl: ../dist/*.whl
+          new_cluster:
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "m5d.large"
+            num_workers: 1
+            custom_tags:
+              project: smart-metering
+              layer: serving
+              use_case: _cost_ops
+              component: cost_snapshot
+          spark_python_task:
+            python_file: ../analytics/jobs/cost_snapshot.py
