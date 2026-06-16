@@ -170,10 +170,25 @@ def create_app() -> Dash:
     return app
 
 
+# Module-level Dash app + its underlying Flask server. Building the app at
+# import time (rather than only inside ``main()``) gives gunicorn a stable WSGI
+# callable to target: ``gunicorn app.main:server`` (how Databricks Apps runs us;
+# see ``app.yaml``). Construction is backend-free — pages only touch the data
+# backend inside request-time callbacks — so importing this module never opens a
+# Databricks connection and stays safe under the default mock backend.
+app: Dash = create_app()
+server = app.server  # WSGI entry-point for gunicorn (``app.main:server``).
+
+
 def main() -> None:
-    """Entry-point for ``smart-metering-app`` / ``python -m app``."""
+    """Entry-point for ``smart-metering-app`` / ``python -m app`` (local dev).
+
+    Runs the same module-level ``app`` on Dash's built-in server. Local runs
+    default to the offline mock backend (CONTRACT §6), so no Databricks
+    credentials are required; the hosted deployment instead goes through
+    gunicorn against ``server`` above.
+    """
     cfg = bk.get_config()
-    app = create_app()
     app.run(host=cfg.server_host, port=cfg.server_port, debug=False)
 
 

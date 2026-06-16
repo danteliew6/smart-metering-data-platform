@@ -44,6 +44,10 @@ class DatabricksBackend(DataBackend):
 
         if not self._config.host:
             raise RuntimeError("DATABRICKS_HOST must be set for the databricks backend")
+        if not self._config.warehouse_id:
+            raise RuntimeError("DATABRICKS_WAREHOUSE_ID must be set for the databricks backend")
+        if not self._config.catalog:
+            raise RuntimeError("DATABRICKS_CATALOG must be set for the databricks backend")
 
         http_path = f"/sql/1.0/warehouses/{self._config.warehouse_id}"
         kwargs: dict[str, object] = {

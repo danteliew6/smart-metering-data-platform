@@ -86,16 +86,19 @@ MOCK_NUM_METERS=2000 MOCK_SEED=7 APP_PORT=8051 uv run python -m app
 uv pip install -e ".[app,databricks]"
 
 export DATA_BACKEND=databricks
-export DATABRICKS_HOST=fevm-dante-classic-stable.cloud.databricks.com
+export DATABRICKS_HOST=<workspace-host>.cloud.databricks.com
 export DATABRICKS_TOKEN=<pat>          # or rely on the app SP / CLI profile
-# catalog/schema/warehouse default to the contract values (§1); override if needed
+# catalog + warehouse have no code defaults — supply them for the live backend:
+export DATABRICKS_CATALOG=<catalog>
+export DATABRICKS_WAREHOUSE_ID=<warehouse-id>
 uv run python -m app
 ```
 
 The real backend selects exactly the documented columns from
-`dante_classic_stable_catalog.smart_metering.{silver_interval, silver_meter_dim,
+`<catalog>.smart_metering.{silver_interval, silver_meter_dim,
 gold_neutral_integrity, gold_transformer_load, gold_ev_pv_detection,
-gold_grid_topology}` (warehouse id `114b2f7bfa1273b1`).
+gold_grid_topology}`. For the hosted deployment these coordinates are set in
+[`../app.yaml`](../app.yaml); see [`../docs/DEPLOY_APP.md`](../docs/DEPLOY_APP.md).
 
 ### Configuration reference
 
@@ -104,9 +107,9 @@ gold_grid_topology}` (warehouse id `114b2f7bfa1273b1`).
 | `DATA_BACKEND` | `mock` | `mock` or `databricks` |
 | `DATABRICKS_HOST` | — | Workspace host (real mode) |
 | `DATABRICKS_TOKEN` | — | PAT; omit to use the SP / CLI credential chain |
-| `DATABRICKS_CATALOG` | `dante_classic_stable_catalog` | Unity Catalog catalog |
+| `DATABRICKS_CATALOG` | — | Unity Catalog catalog (required for `databricks` backend; set by the deployment, e.g. `app.yaml`) |
 | `DATABRICKS_SCHEMA` | `smart_metering` | Schema |
-| `DATABRICKS_WAREHOUSE_ID` | `114b2f7bfa1273b1` | SQL Warehouse id |
+| `DATABRICKS_WAREHOUSE_ID` | — | SQL Warehouse id (required for `databricks` backend; set by the deployment / Apps `sql-warehouse` resource) |
 | `MOCK_NUM_METERS` | `25000` | Reported fleet size (mock) |
 | `MOCK_SEED` | `42` | RNG seed for reproducible synthetic data |
 | `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8050` | Server bind address |

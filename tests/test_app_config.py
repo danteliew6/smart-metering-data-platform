@@ -22,6 +22,24 @@ def test_defaults_are_offline_mock() -> None:
     assert cfg.warehouse_id == DEFAULT_WAREHOUSE_ID
 
 
+def test_workspace_coords_not_hardcoded() -> None:
+    # The live catalog/warehouse belong to the deployment environment, not the
+    # source tree: code defaults must be empty so nothing dev-specific ships.
+    # The hosted app supplies them via app.yaml / the sql-warehouse resource.
+    assert DEFAULT_CATALOG == ""
+    assert DEFAULT_WAREHOUSE_ID == ""
+
+
+def test_env_drives_workspace_coords(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_BACKEND", "databricks")
+    monkeypatch.setenv("DATABRICKS_CATALOG", "some_catalog")
+    monkeypatch.setenv("DATABRICKS_WAREHOUSE_ID", "wh123")
+    cfg = load_config()
+    assert cfg.catalog == "some_catalog"
+    assert cfg.warehouse_id == "wh123"
+    assert cfg.table("silver_interval") == "some_catalog.smart_metering.silver_interval"
+
+
 def test_table_prefix_and_table() -> None:
     cfg = AppConfig(catalog="cat", schema="sch")
     assert cfg.table_prefix == "cat.sch"

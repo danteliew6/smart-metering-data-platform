@@ -8,10 +8,13 @@ backend** out of the box (CONTRACT §6 — "Default to mock so it runs offline")
 Environment variables
 ----------------------
 ``DATA_BACKEND``        ``mock`` (default) or ``databricks``.
-``DATABRICKS_CATALOG``  Unity Catalog catalog (default from CONTRACT §1).
+``DATABRICKS_CATALOG``  Unity Catalog catalog (no baked-in default — set by the
+                        deployment, e.g. ``app.yaml``; empty under mock).
 ``DATABRICKS_SCHEMA``   Schema (default ``smart_metering``).
-``DATABRICKS_WAREHOUSE_ID``  SQL Warehouse id (default from CONTRACT §1).
-``DATABRICKS_HOST``     Workspace host, e.g. ``adb-xxx.cloud.databricks.com``.
+``DATABRICKS_WAREHOUSE_ID``  SQL Warehouse id (no baked-in default — set by the
+                        deployment / Apps ``sql-warehouse`` resource).
+``DATABRICKS_HOST``     Workspace host, e.g. ``adb-xxx.cloud.databricks.com``
+                        (injected by the Apps runtime when hosted).
 ``DATABRICKS_TOKEN``    PAT for the SQL connector (else CLI/SP auth is used).
 ``MOCK_NUM_METERS``     Synthetic fleet size for the mock backend (default 25000).
 ``MOCK_SEED``           RNG seed for reproducible synthetic data (default 42).
@@ -24,11 +27,16 @@ import os
 from dataclasses import dataclass, field
 from enum import Enum
 
-# Contract-pinned defaults (CONTRACT §1). The live prototype scale is ~25k
-# meters (CONTRACT §2); the mock backend honours that by default.
-DEFAULT_CATALOG = "dante_classic_stable_catalog"
+# Workspace coordinates are intentionally NOT baked in as code defaults: the
+# live catalog/warehouse belong to the deployment environment, not the source
+# tree. They are sourced from the environment (the hosted app sets them in
+# ``app.yaml`` / via the Apps ``sql-warehouse`` resource) and fall back to empty
+# so the offline mock backend — which needs none of them — runs with zero env
+# set (CONTRACT §6 "default to mock so it runs offline"). The databricks backend
+# validates that the required ones are present before connecting.
+DEFAULT_CATALOG = ""
 DEFAULT_SCHEMA = "smart_metering"
-DEFAULT_WAREHOUSE_ID = "114b2f7bfa1273b1"
+DEFAULT_WAREHOUSE_ID = ""
 DEFAULT_MOCK_NUM_METERS = 25_000
 DEFAULT_MOCK_SEED = 42
 
