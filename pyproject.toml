@@ -23,7 +23,9 @@ dependencies = [
 # root requirements.txt (the Apps runtime prefers pip + requirements.txt).
 app = [
     "dash>=2.16",
-    "plotly>=5.18",
+    "plotly>=5.20",
+    "pandas>=2.0",
+    "numpy>=1.24",
     "gunicorn>=21.2",
 ]
 # Live SQL-Warehouse backend (DATA_BACKEND=databricks). Lazy-imported, so only
@@ -47,23 +49,6 @@ ml = [
 # warehouse. Optional: the SQL/param builders are pure and tested offline; only
 # the run_query() execution path needs the connector.
 cost = [
-    "databricks-sql-connector>=3.0",
-]
-# Analytics web application (Dash). Installable offline; the mock backend needs
-# only dash/plotly/pandas/numpy. The hosted Databricks App serves it under
-# gunicorn. See app/README.md.
-app = [
-    "dash>=2.16",
-    "plotly>=5.20",
-    "pandas>=2.0",
-    "numpy>=1.24",
-    "gunicorn>=21.0",
-]
-# Real Databricks backend (live SQL Warehouse). Optional — the app defaults to
-# the offline mock backend and only imports this when DATA_BACKEND=databricks.
-# (databricks-sql-connector is also pulled in by the `cost` extra; extras may
-# overlap, so both declare it independently.)
-databricks = [
     "databricks-sql-connector>=3.0",
 ]
 dev = [
