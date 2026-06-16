@@ -1,31 +1,46 @@
 [project]
-name = "smart-metering-generator-ingest"
+name = "smart-metering-data-platform"
 version = "0.1.0"
-description = "Synthetic smart-meter interval-data generator and Bronze streaming ingest"
+description = "Run-rate cost estimator and analytics app for the Smart Metering Data Platform"
+readme = "cost_model/README.md"
 requires-python = ">=3.10"
 dependencies = [
     "jsonschema>=4.0",
 ]
 
 [project.optional-dependencies]
-# Spark is provided by the Databricks runtime in production; install locally
-# only if you want to exercise ingest_bronze end-to-end.
-spark = ["pyspark>=3.5"]
+# Analytics web application (Dash). Installable offline; the mock backend needs
+# only dash/plotly/pandas/numpy. See app/README.md.
+app = [
+    "dash>=2.16",
+    "plotly>=5.20",
+    "pandas>=2.0",
+    "numpy>=1.24",
+]
+# Real Databricks backend (live SQL Warehouse). Optional — the app defaults to
+# the offline mock backend and only imports this when DATA_BACKEND=databricks.
+databricks = [
+    "databricks-sql-connector>=3.0",
+]
 dev = [
     "ruff>=0.5",
     "black>=24.0",
     "mypy>=1.10",
-    "pytest>=8.0",
-    "jsonschema>=4.0",
+    "types-PyYAML>=6.0",
+    "pandas-stubs>=2.0",
+    # app deps so the test suite can import app.* and the gates can check it
+    "dash>=2.16",
+    "plotly>=5.20",
+    "pandas>=2.0",
+    "numpy>=1.24",
 ]
 
 [project.scripts]
-smart-meter-generator = "generator:main"
-smart-meter-bronze-ingest = "ingest_bronze:main"
+cost-estimator = "cost_model.estimator:_cli"
+smart-metering-app = "app.main:main"
 
-[tool.setuptools]
-package-dir = { "" = "src" }
-py-modules = ["generator", "ingest_bronze", "schema"]
+[tool.setuptools.packages.find]
+include = ["cost_model*", "app*"]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -37,7 +52,21 @@ target-version = "py310"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "W"]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+]
+ignore = [
+    "E501",  # line too long (handled by black)
+    "B008",  # function call in default argument
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cost_model", "app"]
 
 [tool.black]
 line-length = 100
@@ -50,6 +79,22 @@ ignore_missing_imports = true
 disallow_untyped_defs = false
 warn_unused_ignores = false
 
+# Dash/Plotly ship no (or partial) type stubs; the callback decorators are
+# inherently untyped. Relax the strict-decorator checks for the view layer.
+[[tool.mypy.overrides]]
+module = ["app.pages.*", "app.main", "app.components"]
+disallow_untyped_decorators = false
+
+# pandas-stubs types most DataFrame operations as returning Any, which trips
+# `warn_return_any` pervasively in modules that build/return DataFrames. Relax
+# only that one check for the pandas-heavy data/transform/backend modules; every
+# other strict check (untyped defs, optional handling, etc.) still applies, and
+# the pure cost_model package stays fully strict.
+[[tool.mypy.overrides]]
+module = ["app.transforms.*", "app.data.*"]
+warn_return_any = false
+
+# ── pytest ────────────────────────────────────────────────────────────────────
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
