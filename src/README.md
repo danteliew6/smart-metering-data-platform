@@ -64,18 +64,26 @@ different transformers are not (~0.2).
 
 - **Tunable magnitude.** `--transformer-common-mode-v` (config field
   `transformer_common_mode_v`, **default `3.0` V**) sets the RMS magnitude of the
-  shared component. It is sized to dominate the independent per-phase noise
-  without pushing voltages outside the realistic ±10 % band — readings stay
-  comfortably inside **207–253 V**, so the sag/swell `VOLTAGE_OUT_OF_RANGE` logic
-  remains sensible. Set it to `0.0` to restore the legacy independent-voltage
-  behaviour.
+  shared component. **At the default `3.0` V** it is sized to dominate the
+  independent per-phase noise without pushing healthy-meter voltages outside the
+  realistic ±10 % band — readings stay comfortably inside **207–253 V**, so the
+  sag/swell `VOLTAGE_OUT_OF_RANGE` logic remains sensible. The shared swing
+  reaches a few × its RMS magnitude at peak, so **large overrides (above
+  ~`10.0` V) can push even healthy meters out of band on purpose** — useful for
+  stress-testing the out-of-range detector. The generator emits a
+  `warnings.warn(...)` when the magnitude exceeds `10.0` V
+  (`COMMON_MODE_SOFT_MAX_V`) to flag this; it is a soft limit, not a hard error.
+  Set it to `0.0` to restore the legacy independent-voltage behaviour.
 - **Deterministic.** The shared signal is a pure function of the interval
   timestamp, with parameters drawn from an RNG seeded by `seed` **+ the
   transformer's global index**. It is disjoint from the per-message emission RNG
   (`seed + 1`), so a given `(seed, transformer)` always yields the same curve and
   enabling/disabling the component never perturbs any other seeded signal. The
   message **schema is unchanged** — `voltage_v` is the same field; only its
-  *values* gain the shared component.
+  *values* gain the shared component. Note: the slow drift term is anchored to
+  **wall-clock epoch**, so the drift phase at a given simulation hour depends on
+  the calendar `start_time` — deterministic for a fixed start date, but a
+  different start date yields a different drift phase at the same hour-of-day.
 
 ### Power sign convention
 

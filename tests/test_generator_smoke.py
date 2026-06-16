@@ -197,6 +197,9 @@ def test_same_transformer_voltages_more_correlated_than_different() -> None:
     mean_same = statistics.mean(same_tx_corrs)
     mean_diff = statistics.mean(diff_tx_corrs)
 
+    # Typical observed values for this config: ~0.72 same-TX vs ~0.17 cross-TX.
+    # A drop below these thresholds signals a deliberate change to the
+    # common-mode signal (or a regression), not random flakiness.
     assert mean_same > mean_diff + 0.3, (
         f"same-transformer voltage correlation ({mean_same:.3f}) should clearly "
         f"exceed different-transformer correlation ({mean_diff:.3f})"
@@ -240,7 +243,14 @@ def test_voltages_stay_in_realistic_band_with_common_mode() -> None:
     for msg in iter_messages(config, max_messages=config.num_meters * 32):
         for v in msg["measurements"]["voltage_v"]:  # type: ignore[index]
             total += 1
-            # Healthy (non-neutral-fault) meters must never blow far past the band.
+            # Correctness coupling: neutral-fault meters apply a multiplicative
+            # voltage distortion (up to x1.12, see generate_measurement), so they
+            # can legitimately exceed 260 V and are exempted from the hard-bound
+            # assert here. They are *always* tagged NEUTRAL_INTEGRITY_SUSPECT, so
+            # filtering on that flag isolates the healthy population. Only healthy
+            # meters -- whose voltage is base + per-phase noise + common-mode --
+            # are asserted against the 200-260 V hard bound. (A regression that
+            # stopped setting the flag would surface as a failure here.)
             if "NEUTRAL_INTEGRITY_SUSPECT" not in set(msg["quality_flags"]):  # type: ignore[arg-type]
                 assert 200.0 < v < 260.0, f"voltage {v} unrealistically far outside band"
             if v < 207.0 or v > 253.0:

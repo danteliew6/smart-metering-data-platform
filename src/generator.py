@@ -32,6 +32,7 @@ import random
 import sys
 import time
 import uuid
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,13 @@ NOMINAL_VOLTAGE_V = 230.0
 NOMINAL_FREQUENCY_HZ = 50.0
 DEFAULT_INTERVAL_SECONDS = 900  # 15-minute reads (CONTRACT.md §2)
 FIRMWARE_POOL = ("v3.1.0", "v3.2.1", "v3.2.4", "v4.0.0")
+
+# Soft maximum for the per-transformer common-mode magnitude. Above this, the
+# shared swing can push even HEALTHY meters past the realistic 207-253 V band
+# (the common-mode term reaches a few x its RMS magnitude at peak), so we warn
+# rather than silently emit unrealistic voltages. Not a hard error: large values
+# are still allowed for stress-testing the out-of-range detectors on purpose.
+COMMON_MODE_SOFT_MAX_V = 10.0
 
 # Mix of device types across the meter fleet (must sum to 1.0). Tunable via the
 # CLI only indirectly; the proportions below are the prototype defaults.
@@ -105,6 +113,14 @@ class GeneratorConfig:
             raise ValueError("neutral_fault_rate must be in [0, 1]")
         if self.transformer_common_mode_v < 0.0:
             raise ValueError("transformer_common_mode_v must be >= 0")
+        if self.transformer_common_mode_v > COMMON_MODE_SOFT_MAX_V:
+            warnings.warn(
+                f"transformer_common_mode_v={self.transformer_common_mode_v} exceeds "
+                f"{COMMON_MODE_SOFT_MAX_V} V; the shared swing can push even healthy "
+                "meters outside the realistic 207-253 V band (intentional only when "
+                "stress-testing the VOLTAGE_OUT_OF_RANGE detector).",
+                stacklevel=2,
+            )
 
 
 @dataclass(frozen=True)
@@ -181,9 +197,18 @@ class TransformerProfile:
     def common_mode_v(self, ts: datetime) -> float:
         """Shared voltage offset (volts) for this transformer at ``ts``.
 
-        Bounded by construction to a few × ``magnitude_v``, so it stays well
-        inside the ±10 % (207-253 V) realistic band while being large enough to
-        dominate each meter's independent per-phase noise.
+        At the default magnitude (3.0 V) the offset is bounded by construction to
+        a few × ``magnitude_v`` and stays well inside the ±10 % (207-253 V)
+        realistic band, while still dominating each meter's independent per-phase
+        noise. Large ``magnitude_v`` overrides can push the swing out of band on
+        purpose (see ``COMMON_MODE_SOFT_MAX_V``).
+
+        Note: the slow ``drift`` term is anchored to **wall-clock epoch**
+        (``ts.timestamp()``), not to the simulation start. So the drift phase at a
+        given *simulation hour* depends on the calendar start date -- fully
+        deterministic given the same ``start_time``, but two runs with different
+        start dates see a different drift phase at "08:00". The load-sag term, by
+        contrast, depends only on hour-of-day and is start-date independent.
         """
         if self.magnitude_v <= 0.0:
             return 0.0
@@ -191,7 +216,8 @@ class TransformerProfile:
         # Aggregate-load sag: the shared bus droops as transformer load peaks in
         # the evening (mirrors the diurnal demand shape; negative => sag).
         load_sag = 0.6 * math.sin((hour - 9.0 + self.load_offset_h) / 24.0 * 2.0 * math.pi)
-        # Slow grid-side drift common to the whole transformer.
+        # Slow grid-side drift common to the whole transformer. Anchored to
+        # wall-clock epoch (see docstring note on start-date dependence).
         t_h = ts.timestamp() / 3600.0
         drift = sum(
             amp * math.sin(2.0 * math.pi * t_h / period + phase)
