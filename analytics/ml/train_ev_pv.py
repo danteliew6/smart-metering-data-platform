@@ -161,10 +161,14 @@ def _make_pyfunc_model(classifier: EvPvClassifier):  # type: ignore[no-untyped-d
     """Build a real ``mlflow.pyfunc.PythonModel`` bound to a fitted classifier.
 
     Done here (not at import time) so ``mlflow`` is only required on the cluster.
+    The base class is imported by name (``from mlflow.pyfunc import PythonModel``)
+    rather than referenced as ``mlflow.pyfunc.PythonModel`` so the name resolves
+    for both the runtime and the type-checker -- the latter cannot resolve
+    attribute access on the lazily-populated ``mlflow.pyfunc`` module.
     """
-    import mlflow.pyfunc
+    from mlflow.pyfunc import PythonModel
 
-    class _Wrapped(mlflow.pyfunc.PythonModel):
+    class _Wrapped(PythonModel):  # type: ignore[misc]
         def predict(self, context, model_input, params=None):  # type: ignore[no-untyped-def]
             return classifier.predict_frame(model_input)
 
