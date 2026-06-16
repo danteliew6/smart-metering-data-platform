@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+
 from analytics.core.power import (
     apparent_from_active_reactive,
     reactive_from_apparent_active,

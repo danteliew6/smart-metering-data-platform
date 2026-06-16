@@ -6,6 +6,7 @@ import json
 import math
 
 import pytest
+
 from analytics.core.silver import (
     SILVER_INTERVAL_COLUMNS,
     SILVER_METER_DIM_COLUMNS,

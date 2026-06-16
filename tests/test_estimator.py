@@ -103,9 +103,7 @@ class TestStorageGB:
         assert est.target.gold_gb > 0
 
     def test_total_storage_is_sum(self, est: CostEstimate) -> None:
-        expected = (
-            est.prototype.bronze_gb + est.prototype.silver_gb + est.prototype.gold_gb
-        )
+        expected = est.prototype.bronze_gb + est.prototype.silver_gb + est.prototype.gold_gb
         assert math.isclose(est.prototype.total_storage_gb, expected, rel_tol=1e-9)
 
     def test_storage_extrapolation_linearity(self, est: CostEstimate) -> None:
@@ -124,9 +122,7 @@ class TestStorageGB:
         expected = (1_000 * 1 * 1_000.0 * 1.0) / (2**30)
         assert math.isclose(result, expected, rel_tol=1e-9)
 
-    def test_storage_bronze_less_compressed_than_silver(
-        self, est: CostEstimate
-    ) -> None:
+    def test_storage_bronze_less_compressed_than_silver(self, est: CostEstimate) -> None:
         """
         Bronze (0.40 compression, 90-day retention) vs Silver (0.22, 365-day).
         Silver should be larger due to much longer retention.
@@ -161,10 +157,7 @@ class TestDBU:
     def test_total_dbu_is_sum(self, est: CostEstimate) -> None:
         p = est.prototype
         expected = (
-            p.ingest_dbu_per_day
-            + p.silver_dbu_per_day
-            + p.gold_dbu_per_day
-            + p.sql_dbu_per_day
+            p.ingest_dbu_per_day + p.silver_dbu_per_day + p.gold_dbu_per_day + p.sql_dbu_per_day
         )
         assert math.isclose(p.total_dbu_per_day, expected, rel_tol=1e-9)
 
@@ -327,9 +320,7 @@ class TestUseCases:
 
     def test_use_case_extrapolation_linearity(self, est: CostEstimate) -> None:
         """Incremental costs must also scale linearly with meter count."""
-        for uc_p, uc_t in zip(
-            est.use_cases_prototype, est.use_cases_target, strict=True
-        ):
+        for uc_p, uc_t in zip(est.use_cases_prototype, est.use_cases_target, strict=True):
             ratio = uc_t.incremental_usd_per_month / uc_p.incremental_usd_per_month
             assert math.isclose(
                 ratio, SCALE_FACTOR, rel_tol=1e-9
@@ -487,9 +478,7 @@ class TestOutputFormat:
         for uc in est.use_cases_prototype:
             # Check at least the first 10 chars of the label appear in output
             fragment = uc.label[:10]
-            assert (
-                fragment in output
-            ), f"Use-case label fragment {fragment!r} not found in output"
+            assert fragment in output, f"Use-case label fragment {fragment!r} not found in output"
 
     def test_cli_subprocess_via_package(self) -> None:
         """python -m cost_model exits 0 and prints a table."""
@@ -511,9 +500,7 @@ class TestOutputFormat:
             text=True,
             cwd=Path(__file__).parent.parent,
         )
-        assert (
-            result.returncode == 0
-        ), f"CLI via estimator module failed:\n{result.stderr}"
+        assert result.returncode == 0, f"CLI via estimator module failed:\n{result.stderr}"
         assert "TOTAL baseline USD / month" in result.stdout
         assert "GRAND TOTAL" in result.stdout
 
@@ -571,9 +558,7 @@ class TestImportableAPI:
         pricing = _load_pricing()
         # Double the storage rate
         custom = copy.deepcopy(pricing)
-        custom["storage"]["gb_per_month_usd"] = (
-            pricing["storage"]["gb_per_month_usd"] * 2
-        )
+        custom["storage"]["gb_per_month_usd"] = pricing["storage"]["gb_per_month_usd"] * 2
 
         custom_path = tmp_path / "pricing.yaml"
         custom_path.write_text(yaml.dump(custom))

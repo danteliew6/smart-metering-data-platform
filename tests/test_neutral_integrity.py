@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+
 from analytics.core.neutral_integrity import (
     MIN_POINTS,
     detect_neutral_integrity,
