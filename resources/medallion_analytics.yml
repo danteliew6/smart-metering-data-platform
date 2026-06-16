@@ -1,8 +1,9 @@
 # Asset Bundle fragment for the medallion Silver/Gold analytics (CONTRACT §4-§5).
 #
 # One job: build silver_interval (+ silver_meter_dim) from bronze_meter_raw,
-# then fan out to the four Gold use-case jobs. The Gold tasks all depend on the
-# Silver task and run in parallel.
+# then fan out to the four Gold use-case jobs (all depend on Silver, run in
+# parallel) plus the ML pipeline: train_ev_pv (registers the supervised EV/PV
+# classifier to UC) -> score_ev_pv (batch inference -> gold_ev_pv_predictions).
 resources:
   jobs:
     smart_metering_medallion_analytics:
@@ -76,6 +77,47 @@ resources:
             - whl: ../dist/*.whl
           spark_python_task:
             python_file: ../analytics/jobs/gold_grid_topology.py
+            parameters:
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
+
+        # ML: train the supervised EV/PV classifier on Silver (device_type is
+        # free ground-truth) and register it to the UC Model Registry.
+        - task_key: train_ev_pv
+          depends_on:
+            - task_key: build_silver
+          job_cluster_key: analytics_cluster
+          # Same project wheel as every task above (puts `analytics` + numpy/
+          # pandas on the cluster). The ML extras (scikit-learn, mlflow) are
+          # optional deps of the wheel, so they are attached explicitly here --
+          # a bare `- whl:` install does not pull optional-dependency groups, and
+          # this runs on the standard (non-ML) analytics_cluster.
+          libraries:
+            - whl: ../dist/*.whl
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          spark_python_task:
+            python_file: ../analytics/ml/train_ev_pv.py
+            parameters:
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
+
+        # ML: batch-score the latest registered model -> gold_ev_pv_predictions.
+        # Runs after training so it always picks up a freshly registered version.
+        - task_key: score_ev_pv
+          depends_on:
+            - task_key: train_ev_pv
+          job_cluster_key: analytics_cluster
+          libraries:
+            - whl: ../dist/*.whl
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          spark_python_task:
+            python_file: ../analytics/jobs/gold_ev_pv_predictions.py
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"

@@ -23,6 +23,8 @@ GOLD_NEUTRAL_INTEGRITY = f"{_PREFIX}.gold_neutral_integrity"
 GOLD_TRANSFORMER_LOAD = f"{_PREFIX}.gold_transformer_load"
 GOLD_EV_PV_DETECTION = f"{_PREFIX}.gold_ev_pv_detection"
 GOLD_GRID_TOPOLOGY = f"{_PREFIX}.gold_grid_topology"
+# Gold output of the supervised EV/PV classifier batch-inference job (analytics.ml).
+GOLD_EV_PV_PREDICTIONS = f"{_PREFIX}.gold_ev_pv_predictions"
 
 
 def get_or_create_spark(app_name: str):  # type: ignore[no-untyped-def]
