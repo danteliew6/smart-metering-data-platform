@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import pandas as pd
+
 from analytics.core.transformer import (
     GOLD_TRANSFORMER_LOAD_COLUMNS,
     aggregate_transformers,

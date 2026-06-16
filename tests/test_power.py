@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+
 from analytics.core.power import (
     apparent_from_active_reactive,
     power_factor,
