@@ -1,0 +1,55 @@
+[project]
+name = "smart-metering-generator-ingest"
+version = "0.1.0"
+description = "Synthetic smart-meter interval-data generator and Bronze streaming ingest"
+requires-python = ">=3.10"
+dependencies = [
+    "jsonschema>=4.0",
+]
+
+[project.optional-dependencies]
+# Spark is provided by the Databricks runtime in production; install locally
+# only if you want to exercise ingest_bronze end-to-end.
+spark = ["pyspark>=3.5"]
+dev = [
+    "ruff>=0.5",
+    "black>=24.0",
+    "mypy>=1.10",
+    "pytest>=8.0",
+    "jsonschema>=4.0",
+]
+
+[project.scripts]
+smart-meter-generator = "generator:main"
+smart-meter-bronze-ingest = "ingest_bronze:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["generator", "ingest_bronze", "schema"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "W"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src"]
+ignore_missing_imports = true
+disallow_untyped_defs = false
+warn_unused_ignores = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

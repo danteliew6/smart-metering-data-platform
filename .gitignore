@@ -11,3 +11,4 @@ build/
 .polly/
 node_modules/
 .DS_Store
+uv.lock
