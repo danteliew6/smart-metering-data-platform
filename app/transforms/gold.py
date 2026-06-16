@@ -138,7 +138,14 @@ def transformer_load(
         .reset_index()
     )
 
-    # Per-phase current totals → true phase imbalance per (transformer, interval).
+    # Per-phase current totals → phase imbalance per (transformer, interval).
+    # NOTE: this uses an aggregate per-transformer per-phase current spread
+    # (max-phase vs mean-phase across summed phase currents). That differs
+    # methodologically from the live Gold job's definition in
+    # analytics/README.md ("worst-interval (max_phase − mean)/mean" over the
+    # preserved per-phase arrays of a single meter). Both flag the same
+    # condition, but mock and live phase_imbalance_pct values are not directly
+    # comparable.
     pivot = _phase_current_totals(df, keys)
     phase_mean = pivot.mean(axis=1)
     phase_max = pivot.max(axis=1)
@@ -266,6 +273,7 @@ def _singleton_row(r: pd.Series, feeder_id: object) -> dict[str, object]:
     tx = r["transformer_id"]
     return {
         "meter_id": r["meter_id"],
+        "feeder_id": str(feeder_id),
         "declared_transformer_id": tx,
         "inferred_cluster_id": f"{feeder_id}-0",
         "cluster_size": 1,
@@ -293,6 +301,7 @@ def _cluster_rows(
             rows.append(
                 {
                     "meter_id": m,
+                    "feeder_id": feeder_id,
                     "declared_transformer_id": dtx,
                     "inferred_cluster_id": cluster_id,
                     "cluster_size": len(members),

@@ -125,7 +125,7 @@ contracts live in `app/data/schemas.py`:
 - **`gold_ev_pv_detection`** — `meter_id, device_type, n_intervals,
   export_fraction, is_pv, pv_confidence, n_bursts, burst_fraction, is_ev,
   ev_confidence`
-- **`gold_grid_topology`** — `meter_id, declared_transformer_id,
+- **`gold_grid_topology`** — `meter_id, feeder_id, declared_transformer_id,
   inferred_cluster_id, cluster_size, dominant_transformer_id, cluster_purity,
   agrees_with_declared`
 

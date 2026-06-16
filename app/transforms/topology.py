@@ -13,7 +13,8 @@ import pandas as pd
 def feeder_summary(topology: pd.DataFrame) -> pd.DataFrame:
     """One row per feeder: cluster count, meter count, mean purity, agreement.
 
-    A feeder is parsed from the ``inferred_cluster_id`` (``<feeder>-<n>``).
+    Uses the ``feeder_id`` column from ``gold_grid_topology`` (the partition the
+    clustering ran on).
     """
     if topology.empty:
         return pd.DataFrame(
@@ -25,9 +26,7 @@ def feeder_summary(topology: pd.DataFrame) -> pd.DataFrame:
                 "agreement_rate",
             ]
         )
-    df = topology.copy()
-    df["feeder_id"] = df["inferred_cluster_id"].str.rsplit("-", n=1).str[0]
-    grp = df.groupby("feeder_id")
+    grp = topology.groupby("feeder_id")
     out = grp.agg(
         n_clusters=("inferred_cluster_id", "nunique"),
         n_meters=("meter_id", "nunique"),
@@ -53,7 +52,7 @@ def cluster_summary(
         )
     df = topology.copy()
     if feeder_id is not None:
-        df = df[df["inferred_cluster_id"].str.rsplit("-", n=1).str[0] == feeder_id]
+        df = df[df["feeder_id"] == feeder_id]
     grp = df.groupby("inferred_cluster_id")
     out = grp.agg(
         cluster_size=("cluster_size", "first"),

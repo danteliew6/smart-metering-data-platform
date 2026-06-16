@@ -41,6 +41,29 @@ def test_grid_topology_schema(backend) -> None:  # type: ignore[no-untyped-def]
     _assert_schema(backend.grid_topology(), schemas.GOLD_GRID_TOPOLOGY)
 
 
+def test_grid_topology_documented_columns_in_order() -> None:
+    # Pin the 8 documented gold_grid_topology columns in order
+    # (analytics/README.md + docs/CONTRACT.md, PR #3), incl. feeder_id at idx 1.
+    assert list(schemas.GOLD_GRID_TOPOLOGY.keys()) == [
+        "meter_id",
+        "feeder_id",
+        "declared_transformer_id",
+        "inferred_cluster_id",
+        "cluster_size",
+        "dominant_transformer_id",
+        "cluster_purity",
+        "agrees_with_declared",
+    ]
+
+
+def test_grid_topology_feeder_id_consistent(backend) -> None:  # type: ignore[no-untyped-def]
+    # feeder_id must match the feeder prefix of the inferred_cluster_id
+    # (<feeder>-<local cluster>), since the clustering is partitioned per feeder.
+    gt = backend.grid_topology()
+    derived = gt["inferred_cluster_id"].str.rsplit("-", n=1).str[0]
+    assert (gt["feeder_id"] == derived).all()
+
+
 def test_fleet_summary_shape(backend) -> None:  # type: ignore[no-untyped-def]
     fs = backend.fleet_summary()
     assert isinstance(fs, FleetSummary)

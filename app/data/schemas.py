@@ -66,7 +66,9 @@ SILVER_INTERVAL: dict[str, str] = {
     "num_phases": "int64",
 }
 
-# ── silver_meter_dim (CONTRACT §4) ───────────────────────────────────────────
+# ── silver_meter_dim (CONTRACT §4) — subset the app reads ────────────────────
+# install_date / lat / lon are intentionally omitted: PR #3 emits them null for
+# later enrichment (not in the message contract), and the app does not use them.
 SILVER_METER_DIM: dict[str, str] = {
     "meter_id": "string",
     "device_type": "string",
@@ -122,6 +124,7 @@ GOLD_EV_PV_DETECTION: dict[str, str] = {
 # ── gold_grid_topology (analytics/README.md, use-case 4 deep-dive) ───────────
 GOLD_GRID_TOPOLOGY: dict[str, str] = {
     "meter_id": "string",
+    "feeder_id": "string",
     "declared_transformer_id": "string",
     "inferred_cluster_id": "string",
     "cluster_size": "int64",
