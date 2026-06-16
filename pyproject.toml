@@ -1,15 +1,19 @@
 [project]
 name = "smart-metering-generator-ingest"
 version = "0.1.0"
-description = "Synthetic smart-meter interval-data generator and Bronze streaming ingest"
+description = "Synthetic smart-meter interval-data generator, Bronze ingest, and medallion analytics"
 requires-python = ">=3.10"
 dependencies = [
     "jsonschema>=4.0",
+    # Medallion analytics core (analytics/core) is pure-Python numpy/pandas so
+    # the analytical math is unit-testable on a laptop without Spark.
+    "numpy>=1.24",
+    "pandas>=2.0",
 ]
 
 [project.optional-dependencies]
 # Spark is provided by the Databricks runtime in production; install locally
-# only if you want to exercise ingest_bronze end-to-end.
+# only if you want to exercise the ingest / Silver / Gold jobs end-to-end.
 spark = ["pyspark>=3.5"]
 dev = [
     "ruff>=0.5",
@@ -17,6 +21,9 @@ dev = [
     "mypy>=1.10",
     "pytest>=8.0",
     "jsonschema>=4.0",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "pandas-stubs>=2.0",
 ]
 
 [project.scripts]
@@ -24,8 +31,12 @@ smart-meter-generator = "generator:main"
 smart-meter-bronze-ingest = "ingest_bronze:main"
 
 [tool.setuptools]
-package-dir = { "" = "src" }
 py-modules = ["generator", "ingest_bronze", "schema"]
+packages = ["analytics", "analytics.core", "analytics.jobs"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"analytics" = "analytics"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -34,7 +45,7 @@ build-backend = "setuptools.build_meta"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-src = ["src", "tests"]
+src = ["src", "tests", "analytics"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "W"]
@@ -45,11 +56,11 @@ target-version = ["py310"]
 
 [tool.mypy]
 python_version = "3.10"
-files = ["src"]
+files = ["src", "analytics/core"]
 ignore_missing_imports = true
 disallow_untyped_defs = false
 warn_unused_ignores = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]

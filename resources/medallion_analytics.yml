@@ -1,0 +1,68 @@
+# Asset Bundle fragment for the medallion Silver/Gold analytics (CONTRACT §4-§5).
+#
+# One job: build silver_interval (+ silver_meter_dim) from bronze_meter_raw,
+# then fan out to the four Gold use-case jobs. The Gold tasks all depend on the
+# Silver task and run in parallel.
+resources:
+  jobs:
+    smart_metering_medallion_analytics:
+      name: "[${bundle.target}] smart-metering medallion analytics (silver + gold)"
+      job_clusters:
+        - job_cluster_key: analytics_cluster
+          new_cluster:
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "m5d.large"
+            num_workers: 2
+      tasks:
+        # Silver: parse/type/dedup bronze_meter_raw -> silver_interval + dim.
+        - task_key: build_silver
+          job_cluster_key: analytics_cluster
+          spark_python_task:
+            python_file: ../analytics/jobs/silver_interval.py
+            parameters:
+              - "--bronze-table"
+              - "${var.catalog}.${var.schema}.bronze_meter_raw"
+
+        # Gold use-case 1: neutral-integrity fault detection.
+        - task_key: gold_neutral_integrity
+          depends_on:
+            - task_key: build_silver
+          job_cluster_key: analytics_cluster
+          spark_python_task:
+            python_file: ../analytics/jobs/gold_neutral_integrity.py
+            parameters:
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
+
+        # Gold use-case 2: transformer aggregation + overload/imbalance flags.
+        - task_key: gold_transformer_load
+          depends_on:
+            - task_key: build_silver
+          job_cluster_key: analytics_cluster
+          spark_python_task:
+            python_file: ../analytics/jobs/gold_transformer_load.py
+            parameters:
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
+
+        # Gold use-case 3: EV / PV detection.
+        - task_key: gold_ev_pv_detection
+          depends_on:
+            - task_key: build_silver
+          job_cluster_key: analytics_cluster
+          spark_python_task:
+            python_file: ../analytics/jobs/gold_ev_pv_detection.py
+            parameters:
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
+
+        # Gold use-case 4: grid topology mapping (voltage-correlation clusters).
+        - task_key: gold_grid_topology
+          depends_on:
+            - task_key: build_silver
+          job_cluster_key: analytics_cluster
+          spark_python_task:
+            python_file: ../analytics/jobs/gold_grid_topology.py
+            parameters:
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
