@@ -16,6 +16,8 @@ Heavy frames are built once and cached on first access.
 
 from __future__ import annotations
 
+from datetime import date
+
 import numpy as np
 import pandas as pd
 
@@ -25,6 +27,46 @@ from app.data.base import DataBackend, FleetSummary
 
 _INTERVAL_SECONDS = 900  # 15-minute reads (CONTRACT §2)
 _READS_PER_DAY = 96
+
+# Fixed "yesterday" the synthetic cost snapshot is dated to — one day before the
+# contract's example clock (see ``_build_intervals``), so the demo is
+# reproducible with no wall-clock dependence.
+_MOCK_SNAPSHOT_DATE = pd.Timestamp("2026-06-15")
+
+# Fake supervised-model version the mock EV/PV predictions are stamped with.
+_MOCK_MODEL_VERSION = "mock-rf-1"
+
+# Synthetic per-(use_case, layer, sku, usage_unit) prior-day spend. Mirrors the
+# tag taxonomy on the real clusters (resources/*.yml): the four built use-cases
+# carry the cost_model keys, plus platform/overhead tags (_silver_etl,
+# realtime_ingestion, _generator, _cost_ops, _serving). dbu is the seeded base
+# DBU/day; cost = dbu × the SKU's USD/DBU rate below — so totals are believable
+# and the per-use_case × sku rollup has real structure.
+_DBU_RATE: dict[str, float] = {
+    "JOBS_COMPUTE": 0.15,
+    "JOBS_COMPUTE_PHOTON": 0.15,
+    "DLT_ADVANCED_COMPUTE": 0.36,
+    "SQL_SERVERLESS_COMPUTE": 0.70,
+    "ALL_PURPOSE_COMPUTE": 0.55,
+    "SERVERLESS_JOBS_COMPUTE": 0.30,
+}
+
+# (use_case, layer) -> list of (sku_name, usage_unit, base_dbu_per_day).
+_COST_SNAPSHOT_SPEC: tuple[tuple[str, str, tuple[tuple[str, str, float], ...]], ...] = (
+    ("neutral_integrity", "gold", (("JOBS_COMPUTE", "DBU", 42.0),)),
+    ("transformer_aggregation", "gold", (("JOBS_COMPUTE", "DBU", 21.0),)),
+    (
+        "ev_pv_detection",
+        "gold",
+        (("JOBS_COMPUTE", "DBU", 28.0), ("JOBS_COMPUTE_PHOTON", "DBU", 9.0)),
+    ),
+    ("grid_topology_mapping", "gold", (("ALL_PURPOSE_COMPUTE", "DBU", 64.0),)),
+    ("realtime_ingestion", "ingest", (("SERVERLESS_JOBS_COMPUTE", "DBU", 88.0),)),
+    ("_silver_etl", "silver", (("DLT_ADVANCED_COMPUTE", "DBU", 73.0),)),
+    ("_generator", "ingest", (("JOBS_COMPUTE", "DBU", 17.0),)),
+    ("_cost_ops", "serving", (("SERVERLESS_JOBS_COMPUTE", "DBU", 4.0),)),
+    ("_serving", "serving", (("SQL_SERVERLESS_COMPUTE", "DBU", 35.0),)),
+)
 
 
 class MockBackend(DataBackend):
@@ -47,7 +89,9 @@ class MockBackend(DataBackend):
         self._neutral: pd.DataFrame | None = None
         self._transformer: pd.DataFrame | None = None
         self._evpv: pd.DataFrame | None = None
+        self._evpv_pred: pd.DataFrame | None = None
         self._topology: pd.DataFrame | None = None
+        self._cost_daily: pd.DataFrame | None = None
 
     # ── Topology / meter dimension ────────────────────────────────────────────
     def _build_dim(self) -> pd.DataFrame:
@@ -379,6 +423,62 @@ class MockBackend(DataBackend):
                 max_meters=self._config.mock_max_meters_for_topology,
             )
         return self._topology.copy()
+
+    # ── ML predictions & measured cost ────────────────────────────────────────
+    def ev_pv_predictions(self) -> pd.DataFrame:
+        if self._evpv_pred is None:
+            from app.transforms import gold
+
+            # Derive a plausible model output from the rule verdicts so the
+            # offline demo shows a realistic rule-vs-model comparison. Seeded off
+            # the config seed for determinism.
+            self._evpv_pred = gold.ev_pv_predictions(
+                self.ev_pv_detection(),
+                model_version=_MOCK_MODEL_VERSION,
+                scored_ts=_MOCK_SNAPSHOT_DATE + pd.Timedelta(hours=6),
+                seed=self._seed + 3,
+            )
+        return self._evpv_pred.copy()
+
+    def cost_attribution_daily(self, usage_date: date | None = None) -> pd.DataFrame:
+        """Synthetic prior-day cost snapshot (one fixed day).
+
+        The mock has a single seeded snapshot day (:data:`_MOCK_SNAPSHOT_DATE`).
+        A request for ``None`` (latest) or that exact date returns the rows; any
+        other date returns an empty (schema-shaped) frame, matching the live
+        backend's "no rows for that day" behaviour.
+        """
+        snapshot = self._build_cost_daily()
+        if usage_date is not None and pd.Timestamp(usage_date) != _MOCK_SNAPSHOT_DATE:
+            return snapshot.iloc[0:0].copy()
+        return snapshot.copy()
+
+    def _build_cost_daily(self) -> pd.DataFrame:
+        if self._cost_daily is not None:
+            return self._cost_daily
+        rng = np.random.default_rng(self._seed + 4)
+        snapshot_ts = _MOCK_SNAPSHOT_DATE + pd.Timedelta(hours=2)
+        rows: list[dict[str, object]] = []
+        for use_case, layer, skus in _COST_SNAPSHOT_SPEC:
+            for sku_name, usage_unit, base_dbu in skus:
+                # ±8% seeded variation around the base DBU so totals look real.
+                dbu = float(base_dbu * (1.0 + rng.uniform(-0.08, 0.08)))
+                cost = dbu * _DBU_RATE[sku_name]
+                rows.append(
+                    {
+                        "usage_date": _MOCK_SNAPSHOT_DATE,
+                        "use_case": use_case,
+                        "layer": layer,
+                        "sku_name": sku_name,
+                        "usage_unit": usage_unit,
+                        "dbu_quantity": round(dbu, 2),
+                        "cost_usd": round(cost, 2),
+                        "snapshot_ts": snapshot_ts,
+                    }
+                )
+        df = pd.DataFrame(rows)
+        self._cost_daily = _coerce(df, schemas.GOLD_COST_ATTRIBUTION_DAILY)
+        return self._cost_daily
 
 
 def _coerce(df: pd.DataFrame, spec: dict[str, str]) -> pd.DataFrame:

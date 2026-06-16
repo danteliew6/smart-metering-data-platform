@@ -207,6 +207,53 @@ def ev_pv_detection(intervals: pd.DataFrame) -> pd.DataFrame:
     return _coerce(df, schemas.GOLD_EV_PV_DETECTION)
 
 
+def ev_pv_predictions(
+    detection: pd.DataFrame,
+    *,
+    model_version: str,
+    scored_ts: pd.Timestamp,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Synthesize a ``gold_ev_pv_predictions`` frame from the rule verdicts.
+
+    The mock backend has no trained model, so this derives a *plausible*
+    supervised-classifier output from the rule-based :func:`ev_pv_detection`
+    frame: each meter's ``ev_proba``/``pv_proba`` is anchored to the rule verdict
+    (high when the rule fired, low when it didn't) with seeded Gaussian noise, so
+    the model mostly agrees with the rules but disagrees at the margins — exactly
+    the rule-vs-model comparison the EV/PV page draws. ``pred_is_*`` is the
+    ``proba ≥ 0.5`` threshold. Deterministic for a given seed. Output conforms to
+    :data:`app.data.schemas.GOLD_EV_PV_PREDICTIONS`.
+    """
+    if detection.empty:
+        return _coerce(
+            pd.DataFrame(columns=list(schemas.GOLD_EV_PV_PREDICTIONS.keys())),
+            schemas.GOLD_EV_PV_PREDICTIONS,
+        )
+    rng = np.random.default_rng(seed)
+    n = len(detection)
+    is_ev = detection["is_ev"].fillna(False).to_numpy(dtype=bool)
+    is_pv = detection["is_pv"].fillna(False).to_numpy(dtype=bool)
+
+    # Anchor each probability to the rule verdict, then jitter; clip to (0, 1).
+    ev_proba = np.clip(np.where(is_ev, 0.78, 0.18) + rng.normal(0, 0.16, size=n), 0.001, 0.999)
+    pv_proba = np.clip(np.where(is_pv, 0.80, 0.16) + rng.normal(0, 0.16, size=n), 0.001, 0.999)
+
+    out = pd.DataFrame(
+        {
+            "meter_id": detection["meter_id"].to_numpy(),
+            "device_type": detection["device_type"].to_numpy(),
+            "pred_is_ev": ev_proba >= 0.5,
+            "pred_is_pv": pv_proba >= 0.5,
+            "ev_proba": ev_proba,
+            "pv_proba": pv_proba,
+            "model_version": model_version,
+            "scored_ts": pd.Timestamp(scored_ts),
+        }
+    )
+    return _coerce(out, schemas.GOLD_EV_PV_PREDICTIONS)
+
+
 def _burst_stats(current: np.ndarray, abs_floor: float = 8.0) -> tuple[int, float]:
     """Robust burst test: ``median + 5·MAD`` with an absolute current floor.
 

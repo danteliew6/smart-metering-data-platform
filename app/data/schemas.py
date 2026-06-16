@@ -132,3 +132,34 @@ GOLD_GRID_TOPOLOGY: dict[str, str] = {
     "cluster_purity": "float64",
     "agrees_with_declared": "boolean",
 }
+
+# ── gold_ev_pv_predictions (analytics/jobs/gold_ev_pv_predictions.py) ─────────
+# Batch inference of the supervised EV/PV classifier — the ML counterpart to the
+# rule-based GOLD_EV_PV_DETECTION above. Column order mirrors the job's
+# app-facing PREDICTIONS_COLUMNS contract.
+GOLD_EV_PV_PREDICTIONS: dict[str, str] = {
+    "meter_id": "string",
+    "device_type": "string",
+    "pred_is_ev": "boolean",
+    "pred_is_pv": "boolean",
+    "ev_proba": "float64",
+    "pv_proba": "float64",
+    "model_version": "string",
+    "scored_ts": "datetime64[ns]",
+}
+
+# ── gold_cost_attribution_daily (analytics/jobs/cost_snapshot.py) ─────────────
+# Prior-day tagged Databricks spend, one row per (use_case, layer, sku_name,
+# usage_unit) for a usage_date. Column order mirrors the snapshot job's
+# app-facing COST_ATTRIBUTION_COLUMNS contract. (system.billing is not
+# real-time, so the app reads this logged snapshot, not live billing.)
+GOLD_COST_ATTRIBUTION_DAILY: dict[str, str] = {
+    "usage_date": "datetime64[ns]",
+    "use_case": "string",
+    "layer": "string",
+    "sku_name": "string",
+    "usage_unit": "string",
+    "dbu_quantity": "float64",
+    "cost_usd": "float64",
+    "snapshot_ts": "datetime64[ns]",
+}
