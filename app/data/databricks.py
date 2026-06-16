@@ -12,6 +12,7 @@ credential chain (CLI profile / app service principal — CONTRACT §7).
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 import pandas as pd
@@ -187,11 +188,48 @@ class DatabricksBackend(DataBackend):
     def meter_dim(self) -> pd.DataFrame:
         return self._select("silver_meter_dim", schemas.SILVER_METER_DIM)
 
+    # ── ML predictions & measured cost ────────────────────────────────────────
+    def ev_pv_predictions(self) -> pd.DataFrame:
+        return self._select("gold_ev_pv_predictions", schemas.GOLD_EV_PV_PREDICTIONS)
+
+    def cost_attribution_daily(self, usage_date: date | None = None) -> pd.DataFrame:
+        """Read one day of ``gold_cost_attribution_daily``.
+
+        Filters to the requested ``usage_date`` (inlined as a ``DATE`` literal),
+        or — when ``None`` — to the table's most recent ``usage_date`` via a
+        correlated subquery, so a single round-trip returns exactly the latest
+        day's per-(use_case, sku) rows.
+        """
+        spec = schemas.GOLD_COST_ATTRIBUTION_DAILY
+        cols = ", ".join(spec.keys())
+        table = self._config.table("gold_cost_attribution_daily")
+        if usage_date is None:
+            where = f"usage_date = (SELECT max(usage_date) FROM {table})"
+        else:
+            where = f"usage_date = DATE '{usage_date.isoformat()}'"
+        sql_text = f"SELECT {cols} FROM {table} WHERE {where}"
+        return _coerce(self._query(sql_text), spec)
+
 
 def _coerce(df: pd.DataFrame, spec: dict[str, str]) -> pd.DataFrame:
-    """Order/cast columns to the schema spec (tolerant of missing optionals)."""
+    """Order/cast columns to the schema spec (tolerant of missing optionals).
+
+    datetime64 targets are routed through :func:`pandas.to_datetime` rather than
+    a bare ``.astype``: the SQL connector returns ``DATE`` columns as Python
+    ``datetime.date`` objects and ``TIMESTAMP`` columns as ``datetime``/
+    ``Timestamp`` objects, and ``to_datetime`` coerces all of those (plus
+    strings and already-datetime columns) cleanly, whereas a raw
+    ``astype("datetime64[ns]")`` on an object column of ``datetime.date`` is
+    fragile across pandas versions. This is the path the live
+    ``cost_attribution_daily`` (``usage_date``/``snapshot_ts``) and
+    ``ev_pv_predictions`` (``scored_ts``) queries hit.
+    """
     present = [c for c in spec.keys() if c in df.columns]
     out = df[present].copy()
     for col in present:
-        out[col] = out[col].astype(spec[col])
+        target = spec[col]
+        if target.startswith("datetime64"):
+            out[col] = pd.to_datetime(out[col])
+        else:
+            out[col] = out[col].astype(target)
     return out

@@ -103,3 +103,87 @@ def volume_frame(est: CostEstimate) -> pd.DataFrame:
         ),
     ]
     return pd.DataFrame(rows, columns=["metric", "value_25k", "value_1m"])
+
+
+# ── Measured cost (gold_cost_attribution_daily snapshot) rollups ─────────────
+# These reshape the MEASURED prior-day snapshot the app reads via
+# DataBackend.cost_attribution_daily(). They are pure (no SQL / no backend), so
+# the cost page and the tests share them. The three rollups mirror the three
+# ad-hoc cost-attribution outputs (cost_attribution/query.py): total,
+# by_use_case, by_use_case_x_sku.
+
+
+def measured_total(snapshot: pd.DataFrame) -> float:
+    """Total MEASURED cost (USD) across all rows of the snapshot."""
+    if snapshot.empty:
+        return 0.0
+    return float(snapshot["cost_usd"].sum())
+
+
+def measured_by_use_case(snapshot: pd.DataFrame) -> pd.DataFrame:
+    """MEASURED cost + DBU rolled up per ``use_case`` (descending by cost)."""
+    cols = ["use_case", "cost_usd", "dbu_quantity"]
+    if snapshot.empty:
+        return pd.DataFrame(columns=cols)
+    out = (
+        snapshot.groupby("use_case", as_index=False)
+        .agg(cost_usd=("cost_usd", "sum"), dbu_quantity=("dbu_quantity", "sum"))
+        .sort_values("cost_usd", ascending=False)
+        .reset_index(drop=True)
+    )
+    return out[cols]
+
+
+def measured_by_use_case_x_sku(snapshot: pd.DataFrame) -> pd.DataFrame:
+    """MEASURED cost + DBU per ``(use_case, sku_name, usage_unit)``.
+
+    Sorted by use_case then descending cost within the use_case — the
+    finest-grained of the three rollups.
+    """
+    cols = ["use_case", "sku_name", "usage_unit", "cost_usd", "dbu_quantity"]
+    if snapshot.empty:
+        return pd.DataFrame(columns=cols)
+    out = (
+        snapshot.groupby(["use_case", "sku_name", "usage_unit"], as_index=False)
+        .agg(cost_usd=("cost_usd", "sum"), dbu_quantity=("dbu_quantity", "sum"))
+        .sort_values(["use_case", "cost_usd"], ascending=[True, False])
+        .reset_index(drop=True)
+    )
+    return out[cols]
+
+
+def measured_vs_modeled(snapshot: pd.DataFrame, est: CostEstimate) -> pd.DataFrame:
+    """Join MEASURED per-use_case snapshot cost to the MODELED estimate.
+
+    The snapshot's ``use_case`` tags share the cost_model keys for the four built
+    use-cases (``neutral_integrity``, ``transformer_aggregation``,
+    ``ev_pv_detection``, ``grid_topology_mapping`` — see
+    ``resources/medallion_analytics.yml``), so those rows line up directly. The
+    snapshot also carries platform/overhead tags (``_silver_etl``,
+    ``realtime_ingestion`` …) that have no modeled per-use-case line; those are
+    kept with a NaN ``modeled_usd_per_month`` so the page can show them as
+    measured-only. Returns one row per use_case present in EITHER source.
+
+    Columns: ``use_case``, ``label``, ``measured_usd`` (prior-day, from the
+    snapshot), ``modeled_usd_per_month`` (the 25k-scale incremental estimate).
+    """
+    measured = measured_by_use_case(snapshot)[["use_case", "cost_usd"]].rename(
+        columns={"cost_usd": "measured_usd"}
+    )
+    modeled = pd.DataFrame(
+        {
+            "use_case": [uc.key for uc in est.use_cases_prototype],
+            "label": [uc.label for uc in est.use_cases_prototype],
+            "modeled_usd_per_month": [
+                uc.incremental_usd_per_month for uc in est.use_cases_prototype
+            ],
+        }
+    )
+    joined = measured.merge(modeled, on="use_case", how="outer")
+    # Measured-only tags (platform overhead) have no modeled label — fall back to
+    # the raw use_case key so the row is still legible.
+    joined["label"] = joined["label"].fillna(joined["use_case"])
+    joined = joined.sort_values("measured_usd", ascending=False, na_position="last")
+    return joined[["use_case", "label", "measured_usd", "modeled_usd_per_month"]].reset_index(
+        drop=True
+    )

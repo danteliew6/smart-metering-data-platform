@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import date
 
 import pandas as pd
 
@@ -69,7 +70,7 @@ class DataBackend(ABC):
 
     @abstractmethod
     def ev_pv_detection(self) -> pd.DataFrame:
-        """``gold_ev_pv_detection`` rows."""
+        """``gold_ev_pv_detection`` rows (the rule-based classifier)."""
 
     @abstractmethod
     def grid_topology(self) -> pd.DataFrame:
@@ -78,3 +79,30 @@ class DataBackend(ABC):
     @abstractmethod
     def meter_dim(self) -> pd.DataFrame:
         """``silver_meter_dim`` rows (topology lookup)."""
+
+    # ── ML predictions & measured cost ────────────────────────────────────────
+    @abstractmethod
+    def ev_pv_predictions(self) -> pd.DataFrame:
+        """``gold_ev_pv_predictions`` rows — the supervised EV/PV model's batch
+        inference output (columns per
+        :data:`app.data.schemas.GOLD_EV_PV_PREDICTIONS`). This is the ML
+        counterpart to :meth:`ev_pv_detection`'s rule-based verdicts: one row per
+        scored meter carrying ``pred_is_ev``/``pred_is_pv`` and the model's
+        ``ev_proba``/``pv_proba`` confidences plus the ``model_version`` that
+        produced them. May be empty if the ``score_ev_pv`` job has not run yet;
+        callers must handle an empty frame gracefully.
+        """
+
+    @abstractmethod
+    def cost_attribution_daily(self, usage_date: date | None = None) -> pd.DataFrame:
+        """``gold_cost_attribution_daily`` rows for a single ``usage_date``
+        (columns per :data:`app.data.schemas.GOLD_COST_ATTRIBUTION_DAILY`).
+
+        Returns every ``(use_case, layer, sku_name, usage_unit)`` row recorded
+        for that day — the MEASURED prior-day Databricks spend the daily cost
+        snapshot job logs. When ``usage_date`` is ``None`` the most recent
+        available day is returned; when it is given, exactly that day's rows are
+        returned (empty if none). The snapshot is not real-time (it reflects the
+        last snapshot run over ``system.billing``); callers must handle an empty
+        frame gracefully.
+        """
