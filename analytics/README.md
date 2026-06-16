@@ -153,6 +153,29 @@ matters**.
 | `model_version` | string | UC Model Registry version scored |
 | `scored_ts` | timestamp | when the batch ran (cluster clock) |
 
+### `gold_cost_attribution_daily` — cost attribution (canonical contract)
+
+Prior-day Databricks spend per use-case, written by
+`analytics/jobs/cost_snapshot.py` (the scheduled `smart_metering_cost_snapshot`
+job, PAUSED by default). `system.billing` is **not real-time** — usage rows lag
+hours, up to a day — so the app reads this **logged snapshot** rather than
+querying billing live. This table is the **canonical cost-attribution
+contract**; **column order matters**. The write is idempotent: re-running for a
+date replaces that date's partition (Delta `replaceWhere`). See
+[`../cost_attribution/README.md`](../cost_attribution/README.md) for the tag
+scheme and pricing semantics.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `usage_date` | date | the billed day |
+| `use_case` | string | `use_case` tag (`(untagged)` if missing) |
+| `layer` | string | `layer` tag |
+| `sku_name` | string | billing SKU |
+| `usage_unit` | string | DBU / unit |
+| `dbu_quantity` | double | summed `usage_quantity` |
+| `cost_usd` | double | summed `usage_quantity × pricing.default` |
+| `snapshot_ts` | timestamp | when the snapshot ran |
+
 ## How the Gold algorithms work
 
 - **Neutral integrity** — OLS fit `V ~ a·I + b` per meter; the seeded fault
