@@ -1,0 +1,36 @@
+# Databricks Apps manifest for the Smart Metering analytics app.
+#
+# This file MUST live at the root of the source directory uploaded to the app
+# (the repo root — gunicorn imports `app.main:server` and the `app` package
+# imports `cost_model`, both resolved off this root). The Databricks Apps
+# runtime reads it to install deps (pip install -r requirements.txt) and start
+# the app.
+#
+# The app is served by gunicorn behind the platform's HTTPS front door. We bind
+# 0.0.0.0 on $DATABRICKS_APP_PORT — the one variable the runtime substitutes
+# into the command (the command is NOT run through a shell, so other env vars
+# are read by the app process itself, not interpolated here).
+command:
+  - "gunicorn"
+  - "app.main:server"
+  - "-b"
+  - "0.0.0.0:$DATABRICKS_APP_PORT"
+  - "--workers"
+  - "2"
+
+env:
+  # Use the LIVE SQL-Warehouse backend (not the offline mock default). Host +
+  # service-principal auth are injected by the Apps runtime — never hardcode a
+  # host or token here.
+  - name: DATA_BACKEND
+    value: "databricks"
+  # Workspace coordinates for the Gold/Silver tables (CONTRACT §1). These are
+  # the deployment's values, not code defaults (app/config.py defaults are
+  # empty). DATABRICKS_WAREHOUSE_ID can instead be wired via the Apps
+  # `sql-warehouse` resource (valueFrom: sql-warehouse) — see docs/DEPLOY_APP.md.
+  - name: DATABRICKS_WAREHOUSE_ID
+    value: "114b2f7bfa1273b1"
+  - name: DATABRICKS_CATALOG
+    value: "dante_classic_stable_catalog"
+  - name: DATABRICKS_SCHEMA
+    value: "smart_metering"

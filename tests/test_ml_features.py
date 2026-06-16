@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+
 from analytics.ml.features import (
     FEATURE_COLUMNS,
     ID_COLUMNS,
