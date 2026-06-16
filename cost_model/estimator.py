@@ -225,10 +225,7 @@ def _compute_scale(
     # SQL serving: assume full Silver table scanned daily (dashboards, app)
     sc.sql_dbu_per_day = _dbu_per_day(sc.rows_per_day, sql_dbu_per_million_scanned)
     sc.total_dbu_per_day = (
-        sc.ingest_dbu_per_day
-        + sc.silver_dbu_per_day
-        + sc.gold_dbu_per_day
-        + sc.sql_dbu_per_day
+        sc.ingest_dbu_per_day + sc.silver_dbu_per_day + sc.gold_dbu_per_day + sc.sql_dbu_per_day
     )
 
     # ── USD per month ─────────────────────────────────────────────────────────
@@ -264,9 +261,7 @@ def _compute_use_cases(
     results: list[UseCaseCost] = []
     for key, cfg in use_case_overheads.items():
         fraction: float = float(cfg["compute_fraction_of_gold"])
-        extra_storage_rate: float = float(
-            cfg["extra_storage_gb_per_million_rows_per_month"]
-        )
+        extra_storage_rate: float = float(cfg["extra_storage_gb_per_million_rows_per_month"])
 
         inc_dbu_per_day = gold_dbu_per_day * fraction
         inc_storage_gb = extra_storage_rate * rows_per_million_month
@@ -356,9 +351,7 @@ def estimate_costs(
         ingest_dbu_per_million=float(compute_cfg["ingest_dbu_per_million_rows"]),
         silver_dbu_per_million=float(compute_cfg["silver_dbu_per_million_rows"]),
         gold_dbu_per_million=float(compute_cfg["gold_dbu_per_million_rows"]),
-        sql_dbu_per_million_scanned=float(
-            compute_cfg["sql_dbu_per_million_rows_scanned"]
-        ),
+        sql_dbu_per_million_scanned=float(compute_cfg["sql_dbu_per_million_rows_scanned"]),
         streaming_jobs_usd=float(dbu_rates["streaming_jobs_usd"]),
         dlt_advanced_usd=float(dbu_rates["dlt_advanced_usd"]),
         jobs_general_usd=float(dbu_rates["jobs_general_usd"]),

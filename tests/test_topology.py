@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
 from analytics.core.topology import (
     GOLD_GRID_TOPOLOGY_COLUMNS,
     cluster_by_voltage_correlation,
