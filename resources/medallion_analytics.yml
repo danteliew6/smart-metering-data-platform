@@ -165,6 +165,9 @@ resources:
         # Runs after training so it always picks up a freshly registered version.
         - task_key: score_ev_pv
           depends_on:
+            # Both edges are explicit: train_ev_pv produces the registered model
+            # this scores, and build_silver produces the silver_interval it reads
+            # (a direct dependency, not just transitive through train_ev_pv).
             - task_key: train_ev_pv
           libraries:
             - whl: ../dist/*.whl

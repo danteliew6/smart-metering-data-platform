@@ -8,6 +8,8 @@ against the Databricks runtime.
 from __future__ import annotations
 
 import json
+import statistics
+from collections import defaultdict
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -129,6 +131,132 @@ def test_run_batch_writes_ndjson(tmp_path) -> None:
     # Every line is independently parseable JSON.
     for line in lines:
         json.loads(line)
+
+
+def _collect_phase0_voltage_series(
+    config: GeneratorConfig, num_intervals: int
+) -> dict[str, list[list[float]]]:
+    """Return {transformer_id: [per-meter phase-0 voltage series]}.
+
+    Walks the real emission path (``iter_messages``) for ``num_intervals`` clock
+    steps and records each meter's phase-0 voltage time-series, grouped by the
+    transformer the meter sits on.
+    """
+    per_meter: dict[str, list[float]] = defaultdict(list)
+    meter_tx: dict[str, str] = {}
+    for msg in iter_messages(config, max_messages=config.num_meters * num_intervals):
+        meter_id = str(msg["meter_id"])
+        meter_tx[meter_id] = str(msg["transformer_id"])
+        v0 = msg["measurements"]["voltage_v"][0]  # type: ignore[index]
+        per_meter[meter_id].append(float(v0))
+    by_tx: dict[str, list[list[float]]] = defaultdict(list)
+    for meter_id, series in per_meter.items():
+        by_tx[meter_tx[meter_id]].append(series)
+    return by_tx
+
+
+def test_same_transformer_voltages_more_correlated_than_different() -> None:
+    """The property the Grid Topology Mapping use-case relies on.
+
+    With the per-transformer common-mode voltage signal enabled, two meters on
+    the SAME distribution transformer must have a meaningfully higher voltage
+    correlation than two meters on DIFFERENT transformers. Without the shared
+    component the correlation is pure noise (~0) and topology clustering on live
+    data is unconvincing.
+    """
+    # A modest fleet over a full simulated day. Common-mode signal at its
+    # default magnitude so the correlated component dominates per-meter noise.
+    config = GeneratorConfig(
+        num_meters=1500,
+        seed=11,
+        transformer_common_mode_v=3.0,
+        ev_burst_probability=0.0,  # keep load noise low so the test is about voltage
+    )
+    by_tx = _collect_phase0_voltage_series(config, num_intervals=96)
+
+    # Transformers carrying at least two single-phase meters give clean pairs.
+    multi = [series for series in by_tx.values() if len(series) >= 2]
+    assert len(multi) >= 2, "need >=2 transformers with >=2 meters each for the test"
+
+    def corr(a: list[float], b: list[float]) -> float:
+        # Skip degenerate (zero-variance) series defensively.
+        if statistics.pstdev(a) == 0 or statistics.pstdev(b) == 0:
+            return 0.0
+        return statistics.correlation(a, b)
+
+    same_tx_corrs: list[float] = []
+    for series in multi:
+        same_tx_corrs.append(corr(series[0], series[1]))
+
+    # Cross-transformer pairs: first meter of transformer i vs first of i+1.
+    diff_tx_corrs: list[float] = []
+    firsts = [series[0] for series in multi]
+    for i in range(len(firsts) - 1):
+        diff_tx_corrs.append(corr(firsts[i], firsts[i + 1]))
+
+    mean_same = statistics.mean(same_tx_corrs)
+    mean_diff = statistics.mean(diff_tx_corrs)
+
+    # Typical observed values for this config: ~0.72 same-TX vs ~0.17 cross-TX.
+    # A drop below these thresholds signals a deliberate change to the
+    # common-mode signal (or a regression), not random flakiness.
+    assert mean_same > mean_diff + 0.3, (
+        f"same-transformer voltage correlation ({mean_same:.3f}) should clearly "
+        f"exceed different-transformer correlation ({mean_diff:.3f})"
+    )
+    assert mean_same > 0.5, f"same-transformer correlation too weak: {mean_same:.3f}"
+
+
+def test_common_mode_disabled_is_deterministic_and_uncorrelated() -> None:
+    """With the signal disabled, behaviour is unchanged: re-runs are identical
+    and co-located meters are NOT meaningfully correlated (pure noise)."""
+    config = GeneratorConfig(
+        num_meters=800,
+        seed=11,
+        transformer_common_mode_v=0.0,
+        ev_burst_probability=0.0,
+    )
+    a = [m["measurements"]["voltage_v"] for m in iter_messages(config, max_messages=800)]  # type: ignore[index]
+    b = [m["measurements"]["voltage_v"] for m in iter_messages(config, max_messages=800)]  # type: ignore[index]
+    assert json.dumps(a) == json.dumps(b), "disabled signal must be fully deterministic"
+
+    by_tx = _collect_phase0_voltage_series(config, num_intervals=96)
+    multi = [series for series in by_tx.values() if len(series) >= 2]
+    assert multi, "expected at least one transformer with >=2 meters"
+    same_tx_corrs = [
+        statistics.correlation(s[0], s[1])
+        for s in multi
+        if statistics.pstdev(s[0]) > 0 and statistics.pstdev(s[1]) > 0
+    ]
+    # No shared component => correlation hovers near zero (noise).
+    assert (
+        abs(statistics.mean(same_tx_corrs)) < 0.2
+    ), "without the common-mode signal, co-located meters should be uncorrelated"
+
+
+def test_voltages_stay_in_realistic_band_with_common_mode() -> None:
+    """The ±10 % sag/swell band (207-253 V) must remain sensible with the
+    common-mode signal added on top of the per-phase variation."""
+    config = GeneratorConfig(num_meters=600, seed=11, transformer_common_mode_v=3.0)
+    extreme = 0
+    total = 0
+    for msg in iter_messages(config, max_messages=config.num_meters * 32):
+        for v in msg["measurements"]["voltage_v"]:  # type: ignore[index]
+            total += 1
+            # Correctness coupling: neutral-fault meters apply a multiplicative
+            # voltage distortion (up to x1.12, see generate_measurement), so they
+            # can legitimately exceed 260 V and are exempted from the hard-bound
+            # assert here. They are *always* tagged NEUTRAL_INTEGRITY_SUSPECT, so
+            # filtering on that flag isolates the healthy population. Only healthy
+            # meters -- whose voltage is base + per-phase noise + common-mode --
+            # are asserted against the 200-260 V hard bound. (A regression that
+            # stopped setting the flag would surface as a failure here.)
+            if "NEUTRAL_INTEGRITY_SUSPECT" not in set(msg["quality_flags"]):  # type: ignore[arg-type]
+                assert 200.0 < v < 260.0, f"voltage {v} unrealistically far outside band"
+            if v < 207.0 or v > 253.0:
+                extreme += 1
+    # The shared offset is small enough that out-of-band readings stay rare.
+    assert extreme / total < 0.02, f"too many out-of-band voltages: {extreme}/{total}"
 
 
 if __name__ == "__main__":

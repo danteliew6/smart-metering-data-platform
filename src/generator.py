@@ -32,6 +32,7 @@ import random
 import sys
 import time
 import uuid
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,13 @@ NOMINAL_VOLTAGE_V = 230.0
 NOMINAL_FREQUENCY_HZ = 50.0
 DEFAULT_INTERVAL_SECONDS = 900  # 15-minute reads (CONTRACT.md §2)
 FIRMWARE_POOL = ("v3.1.0", "v3.2.1", "v3.2.4", "v4.0.0")
+
+# Soft maximum for the per-transformer common-mode magnitude. Above this, the
+# shared swing can push even HEALTHY meters past the realistic 207-253 V band
+# (the common-mode term reaches a few x its RMS magnitude at peak), so we warn
+# rather than silently emit unrealistic voltages. Not a hard error: large values
+# are still allowed for stress-testing the out-of-range detectors on purpose.
+COMMON_MODE_SOFT_MAX_V = 10.0
 
 # Mix of device types across the meter fleet (must sum to 1.0). Tunable via the
 # CLI only indirectly; the proportions below are the prototype defaults.
@@ -83,6 +91,13 @@ class GeneratorConfig:
     ev_burst_probability: float = 0.30  # P(EV site is actively charging an interval)
     pv_export_clip: float = 0.0  # below this irradiance, no export
 
+    # Approx. RMS magnitude (volts) of the per-transformer common-mode voltage
+    # signal shared by every meter on the same distribution transformer. This is
+    # the dominant *correlated* component that makes the Grid Topology Mapping
+    # use-case detectable on live data. Set to 0.0 to disable (legacy behaviour:
+    # every meter's voltage is drawn fully independently).
+    transformer_common_mode_v: float = 3.0
+
     # Starting point of the simulated clock. ``None`` => "now", floored to the
     # interval boundary at run start.
     start_time: datetime | None = None
@@ -96,6 +111,16 @@ class GeneratorConfig:
             raise ValueError("interval_seconds must be >= 1")
         if not 0.0 <= self.neutral_fault_rate <= 1.0:
             raise ValueError("neutral_fault_rate must be in [0, 1]")
+        if self.transformer_common_mode_v < 0.0:
+            raise ValueError("transformer_common_mode_v must be >= 0")
+        if self.transformer_common_mode_v > COMMON_MODE_SOFT_MAX_V:
+            warnings.warn(
+                f"transformer_common_mode_v={self.transformer_common_mode_v} exceeds "
+                f"{COMMON_MODE_SOFT_MAX_V} V; the shared swing can push even healthy "
+                "meters outside the realistic 207-253 V band (intentional only when "
+                "stress-testing the VOLTAGE_OUT_OF_RANGE detector).",
+                stacklevel=2,
+            )
 
 
 @dataclass(frozen=True)
@@ -116,12 +141,98 @@ class MeterSpec:
     diurnal_offset_h: float
 
 
+@dataclass(frozen=True)
+class TransformerProfile:
+    """Per-transformer shared *common-mode* voltage signal.
+
+    Every meter fed by the same distribution transformer sees the same
+    secondary-side voltage swing: the transformer's aggregate load sags the
+    shared bus in the evening, and slow grid-side fluctuations drift the whole
+    bus up and down together. We model that shared component here so meters on
+    one transformer have genuinely *correlated* voltage time-series -- the
+    property the Grid Topology Mapping use-case relies on to cluster meters by
+    transformer from voltage data alone.
+
+    The signal is a pure, deterministic function of the timestamp. Its
+    parameters are drawn from an RNG seeded by ``config.seed`` + the
+    transformer's global index, so a given ``(seed, transformer)`` always yields
+    the same curve and the value does not depend on which meter (or in what
+    order) it is evaluated -- it never touches the per-message emission RNG.
+    """
+
+    transformer_id: str
+    magnitude_v: float
+    # Small static per-transformer bias (some transformers sit slightly high/low).
+    static_offset: float
+    # Hours offset of this transformer's aggregate-load sag curve.
+    load_offset_h: float
+    # Slow quasi-random drift, as (amplitude, period_hours, phase_rad) sinusoids.
+    harmonics: tuple[tuple[float, float, float], ...]
+
+    @classmethod
+    def build(
+        cls, transformer_id: str, transformer_global: int, config: GeneratorConfig
+    ) -> TransformerProfile:
+        # Independent, deterministic RNG per transformer: derived from the run
+        # seed combined with the transformer's global index. Disjoint from the
+        # emission RNG (seed + 1), so adding this signal does not perturb any
+        # other draw. The large multiplier de-correlates adjacent transformers.
+        rng = random.Random(config.seed * 1_000_003 + transformer_global)
+        harmonics = tuple(
+            (
+                rng.uniform(0.3, 0.8),  # amplitude (normalized units)
+                rng.uniform(2.0, 9.0),  # period in hours -> slow drift
+                rng.uniform(0.0, 2.0 * math.pi),  # phase
+            )
+            for _ in range(3)
+        )
+        return cls(
+            transformer_id=transformer_id,
+            magnitude_v=config.transformer_common_mode_v,
+            static_offset=rng.uniform(-0.6, 0.6),
+            load_offset_h=rng.uniform(-1.5, 1.5),
+            harmonics=harmonics,
+        )
+
+    def common_mode_v(self, ts: datetime) -> float:
+        """Shared voltage offset (volts) for this transformer at ``ts``.
+
+        At the default magnitude (3.0 V) the offset is bounded by construction to
+        a few × ``magnitude_v`` and stays well inside the ±10 % (207-253 V)
+        realistic band, while still dominating each meter's independent per-phase
+        noise. Large ``magnitude_v`` overrides can push the swing out of band on
+        purpose (see ``COMMON_MODE_SOFT_MAX_V``).
+
+        Note: the slow ``drift`` term is anchored to **wall-clock epoch**
+        (``ts.timestamp()``), not to the simulation start. So the drift phase at a
+        given *simulation hour* depends on the calendar start date -- fully
+        deterministic given the same ``start_time``, but two runs with different
+        start dates see a different drift phase at "08:00". The load-sag term, by
+        contrast, depends only on hour-of-day and is start-date independent.
+        """
+        if self.magnitude_v <= 0.0:
+            return 0.0
+        hour = ts.hour + ts.minute / 60.0
+        # Aggregate-load sag: the shared bus droops as transformer load peaks in
+        # the evening (mirrors the diurnal demand shape; negative => sag).
+        load_sag = 0.6 * math.sin((hour - 9.0 + self.load_offset_h) / 24.0 * 2.0 * math.pi)
+        # Slow grid-side drift common to the whole transformer. Anchored to
+        # wall-clock epoch (see docstring note on start-date dependence).
+        t_h = ts.timestamp() / 3600.0
+        drift = sum(
+            amp * math.sin(2.0 * math.pi * t_h / period + phase)
+            for amp, period, phase in self.harmonics
+        )
+        return self.magnitude_v * (self.static_offset + drift - load_sag)
+
+
 @dataclass
 class Topology:
     """Deterministic meter -> grid-hierarchy assignment."""
 
     config: GeneratorConfig
     meters: list[MeterSpec] = field(default_factory=list)
+    transformers: dict[str, TransformerProfile] = field(default_factory=dict)
 
     @classmethod
     def build(cls, config: GeneratorConfig) -> Topology:
@@ -129,6 +240,7 @@ class Topology:
         rng = random.Random(config.seed)
         device_choices = _weighted_device_assignment(config.num_meters, rng)
         meters: list[MeterSpec] = []
+        transformers: dict[str, TransformerProfile] = {}
         for idx in range(config.num_meters):
             device_type = device_choices[idx]
             region = idx % config.num_regions
@@ -151,6 +263,11 @@ class Topology:
             num_phases = PHASE_COUNT[device_type]
             base_load = _base_load_for(device_type, rng)
             has_fault = rng.random() < config.neutral_fault_rate
+            transformer_id = f"TX-{transformer_global:04d}"
+            if transformer_id not in transformers:
+                transformers[transformer_id] = TransformerProfile.build(
+                    transformer_id, transformer_global, config
+                )
             meters.append(
                 MeterSpec(
                     meter_id=f"MTR-{idx:09d}",
@@ -159,14 +276,14 @@ class Topology:
                     region_id=f"R{region:02d}",
                     substation_id=f"SS-{substation:03d}",
                     feeder_id=f"FDR-{feeder:03d}",
-                    transformer_id=f"TX-{transformer_global:04d}",
+                    transformer_id=transformer_id,
                     num_phases=num_phases,
                     base_load_w=base_load,
                     has_neutral_fault=has_fault,
                     diurnal_offset_h=rng.uniform(-1.5, 1.5),
                 )
             )
-        return cls(config=config, meters=meters)
+        return cls(config=config, meters=meters, transformers=transformers)
 
 
 def _weighted_device_assignment(n: int, rng: random.Random) -> list[str]:
@@ -220,6 +337,7 @@ def generate_measurement(
     ts: datetime,
     config: GeneratorConfig,
     rng: random.Random,
+    common_mode_v: float = 0.0,
 ) -> tuple[dict[str, object], list[str]]:
     """Compute one interval's measurements + quality flags for a meter.
 
@@ -263,7 +381,12 @@ def generate_measurement(
     flow_w = abs(active_w)
 
     # --- Per-phase voltage / current -----------------------------------------
-    base_v = NOMINAL_VOLTAGE_V + rng.gauss(0.0, 1.2)
+    # ``common_mode_v`` is the per-transformer signal shared by every meter on
+    # this transformer (see TransformerProfile). It is added *after* the rng
+    # draw so the emission RNG sequence is byte-identical to the legacy path
+    # when the common-mode component is disabled. This shared term is what makes
+    # voltage correlate across co-located meters for the topology use-case.
+    base_v = NOMINAL_VOLTAGE_V + rng.gauss(0.0, 1.2) + common_mode_v
     voltage_v: list[float] = []
     current_a: list[float] = []
     per_phase_flow_w = flow_w / meter.num_phases if meter.num_phases else flow_w
@@ -317,9 +440,16 @@ def build_message(
     ts: datetime,
     config: GeneratorConfig,
     rng: random.Random,
+    transformer: TransformerProfile | None = None,
 ) -> dict[str, object]:
-    """Assemble one CONTRACT §3 interval message for a meter at a timestamp."""
-    measurements, flags = generate_measurement(meter, ts, config, rng)
+    """Assemble one CONTRACT §3 interval message for a meter at a timestamp.
+
+    ``transformer`` carries the per-transformer common-mode voltage signal
+    shared by all meters on that transformer; when ``None`` the meter's voltage
+    is drawn fully independently (legacy behaviour).
+    """
+    common_mode_v = transformer.common_mode_v(ts) if transformer is not None else 0.0
+    measurements, flags = generate_measurement(meter, ts, config, rng, common_mode_v=common_mode_v)
     return {
         "meter_id": meter.meter_id,
         "device_type": meter.device_type,
@@ -356,7 +486,9 @@ def iter_messages(
     while True:
         ts = start + timedelta(seconds=config.interval_seconds * step)
         for meter in topology.meters:
-            yield build_message(meter, ts, config, rng)
+            yield build_message(
+                meter, ts, config, rng, topology.transformers.get(meter.transformer_id)
+            )
             emitted += 1
             if max_messages is not None and emitted >= max_messages:
                 return
@@ -412,7 +544,14 @@ def run_stream(
         final = output_dir / f"part-{step:08d}.json"
         with tmp.open("w") as fh:
             for meter in topology.meters:
-                fh.write(json.dumps(build_message(meter, ts, config, rng)) + "\n")
+                fh.write(
+                    json.dumps(
+                        build_message(
+                            meter, ts, config, rng, topology.transformers.get(meter.transformer_id)
+                        )
+                    )
+                    + "\n"
+                )
         tmp.rename(final)
         step += 1
         if max_intervals is None or step < max_intervals:
@@ -435,6 +574,7 @@ def _build_config_from_args(args: argparse.Namespace) -> GeneratorConfig:
         seed=args.seed,
         neutral_fault_rate=args.neutral_fault_rate,
         ev_burst_probability=args.ev_burst_probability,
+        transformer_common_mode_v=args.transformer_common_mode_v,
         start_time=start,
     )
 
@@ -447,6 +587,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--neutral-fault-rate", type=float, default=0.02)
     parser.add_argument("--ev-burst-probability", type=float, default=0.30)
+    parser.add_argument(
+        "--transformer-common-mode-v",
+        type=float,
+        default=3.0,
+        help=(
+            "RMS magnitude (volts) of the per-transformer common-mode voltage "
+            "signal shared by all meters on a transformer. This is the dominant "
+            "correlated component the grid-topology use-case clusters on. "
+            "0 disables it (legacy independent-voltage behaviour). Default: 3.0"
+        ),
+    )
     parser.add_argument(
         "--start-time",
         type=str,
