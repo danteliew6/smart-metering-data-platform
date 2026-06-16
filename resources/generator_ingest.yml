@@ -5,6 +5,13 @@
 #   * a job whose continuous Bronze ingest task reads the landing volume and
 #     appends to bronze_meter_raw, plus a generator task that streams synthetic
 #     interval files into that same landing volume.
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): both tasks already run
+# on their own task-scoped new_cluster, so they just carry custom_tags.
+# Real-time interval-data ingestion (bronze_ingest) is its OWN first-class
+# use_case ('realtime_ingestion'), not shared overhead. The synthetic generator
+# (generate_stream) is a test harness tagged '_generator' so it can be excluded
+# from real-cost extrapolation.
 resources:
   volumes:
     smart_metering_landing:
@@ -21,8 +28,12 @@ resources:
   jobs:
     smart_metering_generator_ingest:
       name: "[${bundle.target}] smart-metering generator + bronze ingest"
+      # Coarse job-level fallback tag (cluster-level tags carry the detail).
+      tags:
+        project: smart-metering
       tasks:
         # Continuous Bronze ingest: file-source stream -> bronze_meter_raw.
+        # A real use case in its own right (realtime interval-data ingestion).
         - task_key: bronze_ingest
           spark_python_task:
             python_file: ../src/ingest_bronze.py
@@ -40,6 +51,11 @@ resources:
             node_type_id: "m5d.large"
             # Fixed-size cluster: never autoscale a streaming workload.
             num_workers: 2
+            custom_tags:
+              project: smart-metering
+              layer: bronze
+              use_case: realtime_ingestion
+              component: bronze_ingest
 
         # Synthetic generator streaming NDJSON into the landing volume. Bounded
         # to 96 intervals (one simulated day) so the job terminates cleanly;
@@ -61,3 +77,8 @@ resources:
             spark_version: "15.4.x-scala2.12"
             node_type_id: "m5d.large"
             num_workers: 1
+            custom_tags:
+              project: smart-metering
+              layer: bronze
+              use_case: _generator
+              component: generate_stream
