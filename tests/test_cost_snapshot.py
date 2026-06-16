@@ -11,6 +11,7 @@ import datetime as dt
 
 import pandas as pd
 import pytest
+
 from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
 from analytics.jobs.cost_snapshot import (
     COST_ATTRIBUTION_COLUMNS,

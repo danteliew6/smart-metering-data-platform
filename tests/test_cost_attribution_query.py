@@ -9,8 +9,9 @@ and building the snapshot SELECT.
 from __future__ import annotations
 
 import pytest
-from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
 from cost_attribution import query
+
+from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
 
 
 def test_live_queries_load_and_share_priced_cte() -> None:
