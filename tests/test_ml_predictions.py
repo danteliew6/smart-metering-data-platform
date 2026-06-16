@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pandas as pd
+
 from analytics.jobs.gold_ev_pv_predictions import (
     PREDICTIONS_COLUMNS,
     build_predictions,
