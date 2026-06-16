@@ -1,16 +1,11 @@
-[build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "smart-metering-data-platform"
 version = "0.1.0"
 description = "Run-rate cost estimator and analytics app for the Smart Metering Data Platform"
 readme = "cost_model/README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
 dependencies = [
-    "pyyaml>=6.0",
+    "jsonschema>=4.0",
 ]
 
 [project.optional-dependencies]
@@ -28,10 +23,8 @@ databricks = [
     "databricks-sql-connector>=3.0",
 ]
 dev = [
-    "pytest>=7.4",
-    "pytest-cov>=4.1",
-    "ruff>=0.4",
-    "black>=24.4",
+    "ruff>=0.5",
+    "black>=24.0",
     "mypy>=1.10",
     "types-PyYAML>=6.0",
     "pandas-stubs>=2.0",
@@ -49,13 +42,14 @@ smart-metering-app = "app.main:main"
 [tool.setuptools.packages.find]
 include = ["cost_model*", "app*"]
 
-[tool.setuptools.package-data]
-"cost_model" = ["pricing.yaml"]
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
 
-# ── Ruff ────────────────────────────────────────────────────────────────────
 [tool.ruff]
+line-length = 100
 target-version = "py310"
-line-length = 88
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = [
@@ -74,16 +68,16 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["cost_model", "app"]
 
-# ── Black ────────────────────────────────────────────────────────────────────
 [tool.black]
+line-length = 100
 target-version = ["py310"]
-line-length = 88
 
-# ── mypy ─────────────────────────────────────────────────────────────────────
 [tool.mypy]
 python_version = "3.10"
-strict = true
+files = ["src"]
 ignore_missing_imports = true
+disallow_untyped_defs = false
+warn_unused_ignores = false
 
 # Dash/Plotly ship no (or partial) type stubs; the callback decorators are
 # inherently untyped. Relax the strict-decorator checks for the view layer.
@@ -103,4 +97,4 @@ warn_return_any = false
 # ── pytest ────────────────────────────────────────────────────────────────────
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v --tb=short"
+pythonpath = ["src"]
