@@ -78,6 +78,39 @@ def test_measured_by_use_case_x_sku_rollup() -> None:
     assert ev["cost_usd"].iloc[0] >= ev["cost_usd"].iloc[1]
 
 
+def test_measured_by_use_case_x_sku_distinct_usage_units() -> None:
+    # Contract lock: the same sku_name billed under two different usage_units
+    # (e.g. DBU vs a serverless unit) must stay TWO distinct rows — the rollup
+    # keys on (use_case, sku_name, usage_unit), so live mixed-unit data is not
+    # silently merged.
+    df = pd.DataFrame(
+        [
+            {
+                "usage_date": pd.Timestamp("2026-06-15"),
+                "use_case": "ev_pv_detection",
+                "layer": "gold",
+                "sku_name": "JOBS_COMPUTE",
+                "usage_unit": unit,
+                "dbu_quantity": dbu,
+                "cost_usd": cost,
+                "snapshot_ts": pd.Timestamp("2026-06-15T02:00:00"),
+            }
+            for unit, dbu, cost in [("DBU", 10.0, 1.5), ("USD_PER_HOUR", 2.0, 4.0)]
+        ]
+    )
+    for col, dtype in schemas.GOLD_COST_ATTRIBUTION_DAILY.items():
+        df[col] = df[col].astype(dtype)
+
+    out = cm.measured_by_use_case_x_sku(df)
+    same_sku = out[out["sku_name"] == "JOBS_COMPUTE"]
+    assert len(same_sku) == 2
+    assert set(same_sku["usage_unit"]) == {"DBU", "USD_PER_HOUR"}
+    # The by-use_case rollup, by contrast, collapses both into one use_case row.
+    by_uc = cm.measured_by_use_case(df)
+    assert len(by_uc) == 1
+    assert by_uc["cost_usd"].iloc[0] == 5.5
+
+
 def test_measured_rollups_empty_frames_keep_columns() -> None:
     empty = pd.DataFrame(columns=list(schemas.GOLD_COST_ATTRIBUTION_DAILY.keys()))
     assert cm.measured_by_use_case(empty).empty

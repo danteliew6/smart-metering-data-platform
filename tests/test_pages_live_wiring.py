@@ -36,6 +36,52 @@ def test_evpv_agreement_block_present_and_absent() -> None:
     assert evpv_page._agreement_block(rule, preds.iloc[0:0], has_model=False) is not None
 
 
+def test_evpv_agreement_stats_full_scoring() -> None:
+    b = make_backend()
+    rule = b.ev_pv_detection()
+    preds = b.ev_pv_predictions()
+    stats, n_total, n_unscored = evpv_page.agreement_stats(rule, preds)
+    # Every meter scored → no unscored, total == fleet size.
+    assert n_total == len(rule)
+    assert n_unscored == 0
+    assert list(stats["class"]) == ["EV", "PV"]
+    # agree + rule_only + model_only sums to the scored count (== total here).
+    for _, row in stats.iterrows():
+        assert row["agree"] + row["rule_only"] + row["model_only"] == n_total
+        assert row["unscored"] == 0
+
+
+def test_evpv_agreement_stats_partial_scoring() -> None:
+    # Partial scoring run: the model scored only HALF the meters. The LEFT join
+    # must surface the rest as unscored rather than silently dropping them.
+    b = make_backend()
+    rule = b.ev_pv_detection()
+    preds = b.ev_pv_predictions()
+    half = preds.iloc[: len(preds) // 2]
+
+    stats, n_total, n_unscored = evpv_page.agreement_stats(rule, half)
+    assert n_total == len(rule)  # full meter set retained
+    assert n_unscored == len(rule) - len(half)  # dropped-by-model meters counted
+    # The "unscored" count is reported on every class row for the UI.
+    assert (stats["unscored"] == n_unscored).all()
+    # Agreement % is over the SCORED subset, so it is not diluted to ~0 by the
+    # unscored half — it stays a meaningful figure.
+    assert (stats["agreement_pct"] >= 0.0).all()
+    # And the per-class counts sum to the scored subset, not the full fleet.
+    n_scored = len(half)
+    for _, row in stats.iterrows():
+        assert row["agree"] + row["rule_only"] + row["model_only"] == n_scored
+
+
+def test_evpv_agreement_block_renders_with_partial_scoring() -> None:
+    b = make_backend()
+    rule = b.ev_pv_detection()
+    preds = b.ev_pv_predictions().iloc[: len(rule) // 3]
+    block = evpv_page._agreement_block(rule, preds, has_model=True)
+    # The "N of M meters lack a model score" note is surfaced in the rendered UI.
+    assert "lack a model score" in str(block)
+
+
 def test_evpv_model_scatters_build() -> None:
     b = make_backend()
     preds = b.ev_pv_predictions()

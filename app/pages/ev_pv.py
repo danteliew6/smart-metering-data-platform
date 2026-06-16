@@ -235,8 +235,47 @@ def _compare(df: Any, ev_col: str, pv_col: str) -> go.Figure:
     return fig
 
 
+def agreement_stats(rule: Any, preds: Any) -> tuple[pd.DataFrame, int, int]:
+    """Per-class rule-vs-model agreement counts + (n_total, n_unscored).
+
+    Joins LEFT from the rule/detection frame (the complete meter set) so meters
+    the model has not scored — e.g. after a partial scoring run — are surfaced
+    and counted as ``unscored`` rather than silently dropped (an inner join would
+    hide them and overstate agreement). Agreement % is computed over the SCORED
+    subset only, so it isn't diluted by meters the model never saw. Pure pandas
+    so the audit maths is unit-testable.
+    """
+    merged = rule[["meter_id", "is_ev", "is_pv"]].merge(
+        preds[["meter_id", "pred_is_ev", "pred_is_pv"]], on="meter_id", how="left"
+    )
+    # A meter is "scored" when the model produced a prediction for it; after the
+    # left join, unscored meters carry NaN in both pred columns.
+    scored_mask = merged["pred_is_ev"].notna() & merged["pred_is_pv"].notna()
+    n_total = len(merged)
+    n_unscored = int((~scored_mask).sum())
+    scored = merged[scored_mask]
+    n_scored = len(scored)
+
+    rows = []
+    for label, rcol, pcol in [("EV", "is_ev", "pred_is_ev"), ("PV", "is_pv", "pred_is_pv")]:
+        r = scored[rcol].fillna(False).astype(bool)
+        p = scored[pcol].fillna(False).astype(bool)
+        agree = int((r == p).sum())
+        rows.append(
+            {
+                "class": label,
+                "agree": agree,
+                "rule_only": int((r & ~p).sum()),
+                "model_only": int((~r & p).sum()),
+                "unscored": n_unscored,
+                "agreement_pct": round(100.0 * agree / n_scored, 1) if n_scored else 0.0,
+            }
+        )
+    return pd.DataFrame(rows), n_total, n_unscored
+
+
 def _agreement_block(rule: Any, preds: Any, has_model: bool) -> Any:
-    """Table summarising rule-vs-model agreement per detection class."""
+    """Render the rule-vs-model agreement table (see :func:`agreement_stats`)."""
     if not has_model:
         return html.Div(
             "No model predictions yet — run the score_ev_pv job to populate "
@@ -245,24 +284,11 @@ def _agreement_block(rule: Any, preds: Any, has_model: bool) -> Any:
             style={"color": COLORS["muted"], "fontSize": "0.85rem", "padding": "8px 0"},
         )
 
-    merged = rule[["meter_id", "is_ev", "is_pv"]].merge(
-        preds[["meter_id", "pred_is_ev", "pred_is_pv"]], on="meter_id", how="inner"
+    stats, n_total, n_unscored = agreement_stats(rule, preds)
+    table = data_table(stats, page_size=2, table_id="evpv-agreement-table")
+    note = html.Div(
+        f"{n_unscored:,} of {n_total:,} meters lack a model score "
+        "(agreement % is over the scored subset).",
+        style={"color": COLORS["muted"], "fontSize": "0.8rem", "marginTop": "8px"},
     )
-    rows = []
-    for label, rcol, pcol in [("EV", "is_ev", "pred_is_ev"), ("PV", "is_pv", "pred_is_pv")]:
-        r = merged[rcol].fillna(False)
-        p = merged[pcol].fillna(False)
-        agree = int((r == p).sum())
-        rule_only = int((r & ~p).sum())
-        model_only = int((~r & p).sum())
-        total = len(merged)
-        rows.append(
-            {
-                "class": label,
-                "agree": agree,
-                "rule_only": rule_only,
-                "model_only": model_only,
-                "agreement_pct": round(100.0 * agree / total, 1) if total else 0.0,
-            }
-        )
-    return data_table(pd.DataFrame(rows), page_size=2, table_id="evpv-agreement-table")
+    return html.Div([table, note])

@@ -66,7 +66,8 @@ def layout() -> html.Div:
                 "Measured vs modeled — incremental cost per use-case",
                 dcc.Graph(id="cost-measured-vs-modeled-fig", config={"displayModeBar": False}),
                 subtitle="Measured = prior-day snapshot (USD/day); modeled = "
-                "estimate (USD/month at 25k). Shown only where use_case keys line up.",
+                "estimate (USD/month at 25k). All modeled use-cases shown; the "
+                "measured bar appears where a prior-day snapshot row exists.",
             ),
             html.Div(
                 [
