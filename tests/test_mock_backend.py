@@ -1,0 +1,111 @@
+"""Tests for the mock data backend — schema conformance + signal presence."""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from app.data import schemas
+from app.data.base import FleetSummary
+from tests.conftest_app import make_backend
+
+
+@pytest.fixture(scope="module")
+def backend():  # type: ignore[no-untyped-def]
+    return make_backend()
+
+
+def _assert_schema(df: pd.DataFrame, spec: dict[str, str]) -> None:
+    assert list(df.columns) == list(spec.keys())
+    for col, dtype in spec.items():
+        assert str(df[col].dtype) == dtype, f"{col}: {df[col].dtype} != {dtype}"
+
+
+def test_meter_dim_schema(backend) -> None:  # type: ignore[no-untyped-def]
+    _assert_schema(backend.meter_dim(), schemas.SILVER_METER_DIM)
+
+
+def test_neutral_integrity_schema(backend) -> None:  # type: ignore[no-untyped-def]
+    _assert_schema(backend.neutral_integrity(), schemas.GOLD_NEUTRAL_INTEGRITY)
+
+
+def test_transformer_load_schema(backend) -> None:  # type: ignore[no-untyped-def]
+    _assert_schema(backend.transformer_load(), schemas.GOLD_TRANSFORMER_LOAD)
+
+
+def test_ev_pv_schema(backend) -> None:  # type: ignore[no-untyped-def]
+    _assert_schema(backend.ev_pv_detection(), schemas.GOLD_EV_PV_DETECTION)
+
+
+def test_grid_topology_schema(backend) -> None:  # type: ignore[no-untyped-def]
+    _assert_schema(backend.grid_topology(), schemas.GOLD_GRID_TOPOLOGY)
+
+
+def test_fleet_summary_shape(backend) -> None:  # type: ignore[no-untyped-def]
+    fs = backend.fleet_summary()
+    assert isinstance(fs, FleetSummary)
+    # Reported total honours the configured fleet size (scaled from the sample).
+    assert fs.total_meters == 240
+    assert fs.transformers >= 1
+    assert fs.regions >= 1
+    assert fs.avg_voltage_v > 0
+    assert 49.0 < fs.avg_frequency_hz < 51.0
+
+
+def test_load_curve_columns_and_window(backend) -> None:  # type: ignore[no-untyped-def]
+    lc = backend.load_curve(hours=24)
+    assert list(lc.columns) == [
+        "event_ts",
+        "active_power_kw",
+        "apparent_power_kva",
+        "export_kw",
+        "meter_count",
+    ]
+    assert len(lc) > 0
+    assert lc["active_power_kw"].gt(0).any()
+
+
+def test_recent_reads_limit(backend) -> None:  # type: ignore[no-untyped-def]
+    df = backend.recent_reads(limit=10)
+    assert len(df) <= 10
+    assert "meter_id" in df.columns
+
+
+def test_determinism_same_seed() -> None:
+    a = make_backend().neutral_integrity()
+    b = make_backend().neutral_integrity()
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_device_types_within_contract(backend) -> None:  # type: ignore[no-untyped-def]
+    dim = backend.meter_dim()
+    assert set(dim["device_type"]).issubset(set(schemas.DEVICE_TYPES))
+
+
+def test_meter_ids_match_contract_pattern(backend) -> None:  # type: ignore[no-untyped-def]
+    dim = backend.meter_dim()
+    assert dim["meter_id"].str.match(r"^MTR-\d{9}$").all()
+
+
+def test_signal_present(backend) -> None:  # type: ignore[no-untyped-def]
+    """The seeded use-case signal must actually show up."""
+    ni = backend.neutral_integrity()
+    ev = backend.ev_pv_detection()
+    tl = backend.transformer_load()
+    gt = backend.grid_topology()
+
+    # Some meters flagged, but not all (signal discriminates).
+    n_suspect = int(ni["is_suspect"].sum())
+    assert 0 < n_suspect < len(ni)
+
+    # EV detection confined to declared EV sites in the synthetic data.
+    ev_meters = ev[ev["is_ev"]]
+    assert (ev_meters["device_type"] == "ev_charger_site").all()
+    assert int(ev["is_pv"].sum()) > 0
+
+    # Overload/imbalance discriminate (not all, not none).
+    per_tx_over = tl.groupby("transformer_id")["is_overloaded"].max()
+    assert 0 < int(per_tx_over.sum()) < len(per_tx_over)
+
+    # Topology agreement is strong on the seeded shared-transformer signal.
+    assert float(gt["agrees_with_declared"].mean()) > 0.7

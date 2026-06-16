@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "smart-metering-cost-model"
+name = "smart-metering-data-platform"
 version = "0.1.0"
-description = "Run-rate cost estimator for the Smart Metering Data Platform"
+description = "Run-rate cost estimator and analytics app for the Smart Metering Data Platform"
 readme = "cost_model/README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -14,6 +14,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Analytics web application (Dash). Installable offline; the mock backend needs
+# only dash/plotly/pandas/numpy. See app/README.md.
+app = [
+    "dash>=2.16",
+    "plotly>=5.20",
+    "pandas>=2.0",
+    "numpy>=1.24",
+]
+# Real Databricks backend (live SQL Warehouse). Optional — the app defaults to
+# the offline mock backend and only imports this when DATA_BACKEND=databricks.
+databricks = [
+    "databricks-sql-connector>=3.0",
+]
 dev = [
     "pytest>=7.4",
     "pytest-cov>=4.1",
@@ -21,13 +34,20 @@ dev = [
     "black>=24.4",
     "mypy>=1.10",
     "types-PyYAML>=6.0",
+    "pandas-stubs>=2.0",
+    # app deps so the test suite can import app.* and the gates can check it
+    "dash>=2.16",
+    "plotly>=5.20",
+    "pandas>=2.0",
+    "numpy>=1.24",
 ]
 
 [project.scripts]
 cost-estimator = "cost_model.estimator:_cli"
+smart-metering-app = "app.main:main"
 
 [tool.setuptools.packages.find]
-include = ["cost_model*"]
+include = ["cost_model*", "app*"]
 
 [tool.setuptools.package-data]
 "cost_model" = ["pricing.yaml"]
@@ -52,7 +72,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["cost_model"]
+known-first-party = ["cost_model", "app"]
 
 # ── Black ────────────────────────────────────────────────────────────────────
 [tool.black]
@@ -64,6 +84,21 @@ line-length = 88
 python_version = "3.10"
 strict = true
 ignore_missing_imports = true
+
+# Dash/Plotly ship no (or partial) type stubs; the callback decorators are
+# inherently untyped. Relax the strict-decorator checks for the view layer.
+[[tool.mypy.overrides]]
+module = ["app.pages.*", "app.main", "app.components"]
+disallow_untyped_decorators = false
+
+# pandas-stubs types most DataFrame operations as returning Any, which trips
+# `warn_return_any` pervasively in modules that build/return DataFrames. Relax
+# only that one check for the pandas-heavy data/transform/backend modules; every
+# other strict check (untyped defs, optional handling, etc.) still applies, and
+# the pure cost_model package stays fully strict.
+[[tool.mypy.overrides]]
+module = ["app.transforms.*", "app.data.*"]
+warn_return_any = false
 
 # ── pytest ────────────────────────────────────────────────────────────────────
 [tool.pytest.ini_options]
