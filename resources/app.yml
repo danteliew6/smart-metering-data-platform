@@ -1,13 +1,46 @@
 # Asset Bundle fragment for the HOSTED Databricks App (CONTRACT §6 serving
-# layer). `databricks bundle deploy` provisions this app resource; the app then
-# serves the multi-page Dash analytics UI at a real workspace URL:
-#   https://<app-name>-<workspace_id>.aws.databricksapps.com
+# layer), configured for GIT-BACKED deployment.
 #
-# Apps are configured minimally here — the run command and environment live in
-# the source-root app.yaml (NOT this file). source_code_path points at the repo
-# root (`..` from resources/) because the gunicorn entrypoint `app.main:server`
-# and the `app` package's `cost_model` import both resolve off that root, and
-# the root app.yaml / requirements.txt must be uploaded with the source.
+# WHY GIT-BACKED: the target workspace (fevm-dante-classic-stable) ENFORCES that
+# every Databricks App be backed by a Git repository. Deploying from
+# bundle-uploaded workspace files (a bare `source_code_path: ..`) is rejected at
+# create time with:
+#   400 INVALID_PARAMETER_VALUE — "Git repository is required for Databricks
+#   Apps in this workspace. Please specify a Git repository for your app ..."
+# So instead of uploading the source, we point the app at the GitHub repo and a
+# branch; the Apps runtime clones the repo and serves from it.
+#
+# MECHANISM (verified against `databricks bundle schema`, CLI v1.3.0):
+#   * `git_repository` — names the backing repository. Required subfields:
+#     provider, url.
+#   * `git_source` — pins the ref to deploy (branch/tag/commit) and the path
+#     within the repo to serve from (source_code_path). The app source lives at
+#     the REPO ROOT (app.yaml, app/, cost_model/, requirements.txt), so
+#     source_code_path is "." .
+# The two are used together: git_repository says WHERE the repo is, git_source
+# says WHICH ref + subpath to deploy. With git-backing there is NO top-level
+# `source_code_path` (that field is only for bundle-uploaded workspace files,
+# which this workspace rejects).
+#
+# OWNERSHIP / AUTHENTICATION: this repo is owned by the user's PERSONAL GitHub
+# account `danteliew6` and is PUBLIC. `provider: gitHub` is the repo's provider
+# as named in the App/Repos API enum (gitHub, gitLab, ...); it is NOT a
+# credential auth type. The GitRepository object carries only provider + url
+# (there is NO credential_id field), so a Git-backed app does not pin a specific
+# credential — a public repo can be cloned without one.
+#
+# Do NOT use the enterprise "FE field eng" credential (git_username
+# dante-liew_data, credential_id 850382563458553) for this app — that is a
+# separate enterprise account, not the owner of this repo. If THIS workspace
+# requires a registered git-credential even for a public repo, register a
+# danteliew6-scoped PAT credential as the prerequisite instead (see
+# docs/DEPLOY_APP.md). The repo being public means the clone itself needs no
+# secret.
+#
+# The run command and environment still live in the repo-root app.yaml (NOT this
+# file) — gunicorn `app.main:server` and the `app` package's `cost_model` import
+# both resolve off the repo root, which is exactly what source_code_path "."
+# selects.
 #
 # Tagging: the DABs App resource schema has no `tags` field (unlike jobs), so
 # the platform tag set for this resource — project=smart-metering,
@@ -19,6 +52,14 @@ resources:
       name: smart-metering-app
       description: >-
         Smart Metering analytics app (Dash, multi-page) over the Gold/Silver
-        tables. Tags: project=smart-metering, layer=serving,
-        use_case=_serving, component=app.
-      source_code_path: ..
+        tables. Git-backed deployment. Tags: project=smart-metering,
+        layer=serving, use_case=_serving, component=app.
+      # WHERE the app code lives — the public GitHub repository.
+      git_repository:
+        provider: gitHub
+        url: https://github.com/danteliew6/smart-metering-data-platform
+      # WHICH ref + subpath to deploy. Branch `main`; the app source (app.yaml,
+      # app/, cost_model/, requirements.txt) is at the repo root, so "." .
+      git_source:
+        branch: main
+        source_code_path: "."

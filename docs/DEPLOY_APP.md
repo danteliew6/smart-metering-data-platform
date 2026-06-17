@@ -1,16 +1,24 @@
-# Deploying the Smart Metering Analytics App (Hosted Databricks App)
+# Deploying the Smart Metering Analytics App (Git-backed Databricks App)
 
 The multi-page Dash analytics app ships as a **hosted Databricks App**,
 provisioned through this project's Asset Bundle. Once deployed it gets a real
 workspace URL and reads the live Gold/Silver tables via a SQL Warehouse using
 the app's own service principal.
 
+> **This workspace requires Git-backed apps.** `fevm-dante-classic-stable`
+> rejects apps deployed from bundle-uploaded workspace files with:
+> `400 INVALID_PARAMETER_VALUE — "Git repository is required for Databricks
+> Apps in this workspace. Please specify a Git repository for your app …"`.
+> The app is therefore configured to deploy **directly from the GitHub repo**,
+> not from uploaded files. See [Git-backed mechanism](#git-backed-mechanism).
+
 - Bundle app resource: [`resources/app.yml`](../resources/app.yml) →
-  `resources.apps.smart_metering_app` (app name `smart-metering-app`).
+  `resources.apps.smart_metering_app` (app name `smart-metering-app`). It uses
+  `git_repository` + `git_source` instead of a top-level `source_code_path`.
 - Runtime manifest: [`app.yaml`](../app.yaml) at the repo root (run command +
   env). The app source root is the repo root, because the gunicorn entrypoint
   `app.main:server` and the `app` package's `cost_model` import both resolve
-  off it.
+  off it — which is exactly what `git_source.source_code_path: "."` selects.
 - Python deps: [`requirements.txt`](../requirements.txt) (the Apps runtime runs
   `pip install -r requirements.txt`).
 
@@ -21,24 +29,107 @@ hardcoded). Local development still defaults to the offline mock backend —
 
 ---
 
+## Git-backed mechanism
+
+The app resource is wired to the public GitHub repo and branch `main`:
+
+```yaml
+# resources/app.yml  (excerpt)
+resources:
+  apps:
+    smart_metering_app:
+      name: smart-metering-app
+      git_repository:
+        provider: gitHub        # provider enum, NOT the credential auth type
+        url: https://github.com/danteliew6/smart-metering-data-platform
+      git_source:
+        branch: main
+        source_code_path: "."   # app source is at the repo root
+```
+
+- `git_repository` (subfields `provider`, `url`) says **where** the repo is.
+- `git_source` (subfields `branch`/`tag`/`commit` + `source_code_path`) pins
+  **which** ref + subpath to deploy.
+- Both fields are present on the App resource in the bundle schema shipped with
+  the CLI in use here (**v1.3.0**) — verify with
+  `databricks bundle schema | grep -A2 git_repository`.
+- There is **no** top-level `source_code_path` — that field is only for
+  bundle-uploaded workspace files, which this workspace rejects.
+
+### Repo ownership and Git authentication
+
+This app is backed by the user's **personal GitHub account `danteliew6`**:
+`https://github.com/danteliew6/smart-metering-data-platform` (branch `main`).
+The repo is **public**, so cloning it requires no secret.
+
+`provider: gitHub` is the repository's provider; it is **not** a credential auth
+type. The GitRepository object carries only `provider` + `url` (no
+`credential_id`), so the app resource does not pin a specific credential — a
+public repo clones without one.
+
+> ⚠️ **Do NOT use the enterprise "FE field eng" credential** (git_username
+> `dante-liew_data`, provider `gitHubOAuth`, credential_id `850382563458553`)
+> for this app. That credential belongs to a different, enterprise account — it
+> is not the owner of this repo. Right now it is the only credential registered
+> in the workspace (`databricks git-credentials list`), but it must not be the
+> one this app authenticates with.
+
+**Prerequisite — a credential is only needed for a *private* repo.** Per the
+Databricks Apps docs, a **public** Git-backed app clones with no credential,
+whereas a **private** repo requires a registered Git credential for the app's
+service principal. This repo is public, so you should not need this step. Only
+if Git-backed app creation unexpectedly fails asking for a credential, register
+a **`danteliew6`-scoped** PAT credential (a fine-grained or classic GitHub PAT
+created under the `danteliew6` account; read access to the repo is sufficient):
+
+```bash
+# Register a danteliew6 GitHub credential (NOT the enterprise one).
+# Flags per `databricks git-credentials create --help`: positional GIT_PROVIDER
+# (gitHub) plus --git-username / --personal-access-token. Add
+# --is-default-for-provider only if you want danteliew6 to be the workspace
+# default for GitHub (it would displace the existing default).
+databricks git-credentials create gitHub \
+  --git-username danteliew6 \
+  --personal-access-token <danteliew6-PAT> \
+  -p fevm-dante-classic-stable
+```
+
+Because the repo is public, no PAT is needed for the clone itself — only run the
+above for a private repo (or in the unlikely case the workspace insists on a
+credential being present).
+
+---
+
 ## 1. Deploy
 
 ```bash
 cd <repo-root>
 
-# Validate (confirms the app resource parses).
+# 0. (Optional) Inspect registered git-credentials. The repo is public so no
+#    credential is required to clone it; only register a danteliew6 credential
+#    (see "Repo ownership and Git authentication") if app creation demands one.
+#    Do NOT rely on the enterprise "FE field eng" / dante-liew_data credential.
+databricks git-credentials list -p fevm-dante-classic-stable
+
+# 1. Validate (confirms the git-backed app resource parses).
 databricks bundle validate -t dev -p fevm-dante-classic-stable
 
-# Deploy: uploads the source (app.yaml, requirements.txt, app/, cost_model/, …)
-# and provisions the app resource.
+# 2. Deploy: provisions the app resource pointing at the danteliew6 GitHub repo.
+#    The Apps runtime clones
+#    github.com/danteliew6/smart-metering-data-platform@main — no source upload.
 databricks bundle deploy -t dev -p fevm-dante-classic-stable
 
-# Apps must be started after deploy — this creates compute and starts gunicorn.
+# 3. Apps must be started after deploy — this creates compute, clones the repo,
+#    runs pip install -r requirements.txt, and starts gunicorn.
 databricks bundle run smart_metering_app -t dev -p fevm-dante-classic-stable
 ```
 
-> First `bundle run` can take a few minutes while the app's compute starts and
-> `pip install -r requirements.txt` runs.
+> Make sure branch `main` of the `danteliew6` repo is **pushed** before
+> deploying — the app clones from GitHub, so only committed-and-pushed code is
+> served.
+>
+> First `bundle run` can take a few minutes while the app's compute starts, the
+> repo is cloned, and `pip install -r requirements.txt` runs.
 
 ## 2. Get the URL
 
