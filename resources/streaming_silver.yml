@@ -34,6 +34,10 @@ resources:
           libraries:
             - whl: ../dist/*.whl
           new_cluster:
+            # UC access mode: dedicated single-user so this cluster has Unity Catalog
+            # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
             spark_version: "15.4.x-scala2.12"
             node_type_id: "m5d.large"
             # Fixed-size cluster: never autoscale a streaming workload.
