@@ -32,6 +32,9 @@ variables:
   checkpoint_path:
     description: Bronze ingest checkpoint location.
     default: /Volumes/dante_classic_stable_catalog/smart_metering/checkpoints/bronze_meter_raw
+  silver_checkpoint_path:
+    description: Continuous Bronze->Silver streaming-upsert checkpoint location.
+    default: /Volumes/dante_classic_stable_catalog/smart_metering/checkpoints/silver_interval_stream
 
 targets:
   dev:

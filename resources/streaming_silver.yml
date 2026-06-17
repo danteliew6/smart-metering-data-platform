@@ -1,0 +1,56 @@
+# Asset Bundle fragment for the CONTINUOUS Bronze->Silver streaming upsert.
+#
+# This is a STANDALONE, forever-running Structured Streaming job
+# (analytics/jobs/silver_stream.py): readStream.table(bronze_meter_raw) ->
+# foreachBatch that reuses the batch build_silver parse/clean/dedup per
+# micro-batch and MERGE-upserts (keep-last on meter_id + event_ts) into
+# silver_interval, checkpointed under the shared checkpoints volume.
+#
+# It is deliberately NOT part of the medallion_analytics Gold DAG: because the
+# stream never terminates it could never satisfy a depends_on edge, so wiring it
+# in would deadlock the four Gold tasks. It runs alongside the bronze_ingest
+# stream as a second always-on job; the batch silver_interval task in
+# medallion_analytics.yml (which the Gold tasks depend_on) is left untouched, so
+# the existing DAG keeps working exactly as before. The two writers share the
+# same silver_interval physical schema (both emit build_silver's output).
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): runs on its own
+# task-scoped new_cluster carrying custom_tags. Continuous Silver upkeep is its
+# own first-class use_case ('streaming_silver'), distinct from the batch
+# '_silver_etl' rebuild, so its DBUs are attributable separately. Fixed-size
+# cluster -- a streaming workload is never autoscaled.
+resources:
+  jobs:
+    smart_metering_streaming_silver:
+      name: "[${bundle.target}] smart-metering continuous bronze->silver upsert"
+      # Coarse job-level fallback tag (cluster-level tags carry the detail).
+      tags:
+        project: smart-metering
+      tasks:
+        - task_key: stream_silver
+          # Same project wheel as the medallion tasks: puts the `analytics`
+          # package (+ numpy/pandas) on the cluster so `from analytics...`
+          # imports resolve, including the reused build_silver.
+          libraries:
+            - whl: ../dist/*.whl
+          new_cluster:
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "m5d.large"
+            # Fixed-size cluster: never autoscale a streaming workload.
+            num_workers: 2
+            custom_tags:
+              project: smart-metering
+              layer: silver
+              use_case: streaming_silver
+              component: stream_silver
+          spark_python_task:
+            python_file: ../analytics/jobs/silver_stream.py
+            parameters:
+              - "--bronze-table"
+              - "${var.catalog}.${var.schema}.bronze_meter_raw"
+              - "--silver-table"
+              - "${var.catalog}.${var.schema}.silver_interval"
+              - "--checkpoint-path"
+              - "${var.silver_checkpoint_path}"
+              - "--trigger"
+              - "30 seconds"
