@@ -74,25 +74,29 @@ public repo clones without one.
 > in the workspace (`databricks git-credentials list`), but it must not be the
 > one this app authenticates with.
 
-**Prerequisite — only if this workspace requires a registered git-credential
-even for a public repo.** If Git-backed app creation fails asking for a
-credential, register a **`danteliew6`-scoped** PAT credential (a fine-grained or
-classic GitHub PAT created under the `danteliew6` account, read access to the
-repo is sufficient since it is public):
+**Prerequisite — a credential is only needed for a *private* repo.** Per the
+Databricks Apps docs, a **public** Git-backed app clones with no credential,
+whereas a **private** repo requires a registered Git credential for the app's
+service principal. This repo is public, so you should not need this step. Only
+if Git-backed app creation unexpectedly fails asking for a credential, register
+a **`danteliew6`-scoped** PAT credential (a fine-grained or classic GitHub PAT
+created under the `danteliew6` account; read access to the repo is sufficient):
 
 ```bash
 # Register a danteliew6 GitHub credential (NOT the enterprise one).
-# Omit --is-default-for-provider so it does not displace any existing default;
-# add it only if you want danteliew6 to be the workspace default for GitHub.
+# Flags per `databricks git-credentials create --help`: positional GIT_PROVIDER
+# (gitHub) plus --git-username / --personal-access-token. Add
+# --is-default-for-provider only if you want danteliew6 to be the workspace
+# default for GitHub (it would displace the existing default).
 databricks git-credentials create gitHub \
   --git-username danteliew6 \
   --personal-access-token <danteliew6-PAT> \
-  --name danteliew6 \
   -p fevm-dante-classic-stable
 ```
 
 Because the repo is public, no PAT is needed for the clone itself — only run the
-above if the workspace insists on a credential being present.
+above for a private repo (or in the unlikely case the workspace insists on a
+credential being present).
 
 ---
 
