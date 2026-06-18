@@ -52,37 +52,56 @@ resources:
             data_security_mode: SINGLE_USER
             single_user_name: ${workspace.current_user.userName}
             spark_version: "15.4.x-scala2.12"
-            node_type_id: "m5d.large"
+            # Right-sized for full scale (1M meters). The file-source stream now
+            # ingests ~tens of millions of rows (1M records/interval x bounded
+            # max-intervals). Bumped from m5d.large/2-workers to give Auto Loader
+            # real parallelism + memory headroom for the larger micro-batches,
+            # while staying conservative: 4 x m5d.xlarge = 16 vCPU / 64 GiB across
+            # executors. Adjust workers up if the stream falls behind.
+            node_type_id: "m5d.xlarge"
             # Fixed-size cluster: never autoscale a streaming workload.
-            num_workers: 2
+            num_workers: 4
             custom_tags:
               project: smart-metering
               layer: bronze
               use_case: realtime_ingestion
               component: bronze_ingest
 
-        # Synthetic generator streaming NDJSON into the landing volume. Bounded
-        # to 96 intervals (one simulated day) so the job terminates cleanly;
-        # drop --max-intervals for an unbounded live sim.
+        # Synthetic generator streaming NDJSON into the landing volume at FULL
+        # scale: 1,000,000 meters on a 5-minute (--interval-seconds 300) cadence.
+        # Each interval emits ~1M records (~0.5 GB), so --max-intervals is bounded
+        # to 12 (= 1 simulated hour at 5-min => ~12M rows) -- a meaningful volume
+        # and real-cost sample without producing an absurd amount of data. Bump to
+        # 24 for a 2-hour sample, or drop --max-intervals for an unbounded live sim.
+        # time-acceleration is kept at 900: at 1M meters generation is the
+        # bottleneck, so the interval/acceleration real-time delay is moot.
         - task_key: generate_stream
           spark_python_task:
             python_file: ../src/generator.py
             parameters:
               - "--num-meters"
-              - "25000"
+              - "1000000"
+              - "--interval-seconds"
+              - "300"
               - "--time-acceleration"
               - "900"
               - "stream"
               - "--output-dir"
               - "${var.landing_path}"
               - "--max-intervals"
-              - "96"
+              - "12"
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
             data_security_mode: SINGLE_USER
             single_user_name: ${workspace.current_user.userName}
             spark_version: "15.4.x-scala2.12"
+            # The generator is a single-process, driver-bound Python loop: it
+            # holds ~1M MeterSpec objects resident and emits 1M JSON lines/interval
+            # on the DRIVER. Executors do no work here, so we keep workers minimal
+            # and instead give the driver a memory-optimized node with substantial
+            # RAM (r5d.2xlarge = 8 vCPU / 64 GiB) to hold the fleet comfortably.
+            driver_node_type_id: "r5d.2xlarge"
             node_type_id: "m5d.large"
             num_workers: 1
             custom_tags:

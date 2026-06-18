@@ -14,14 +14,27 @@ from collections import defaultdict
 import pytest
 from jsonschema import Draft202012Validator
 
-from generator import GeneratorConfig, Topology, iter_messages, run_batch
+from generator import (
+    DEFAULT_INTERVAL_SECONDS,
+    GeneratorConfig,
+    Topology,
+    _build_config_from_args,
+    build_arg_parser,
+    iter_messages,
+    run_batch,
+)
 from schema import DEVICE_TYPES, INTERVAL_MESSAGE_SCHEMA, PHASE_COUNT
 
 # A small, fast fleet that still contains every device type and at least one
-# neutral fault.
+# neutral fault. interval_seconds is pinned to the 15-minute canonical cadence
+# (not the full-scale 5-minute default) so that "96 intervals = one simulated
+# day" holds -- several tests below walk 96 intervals to exercise the full
+# diurnal solar/load curve and the voltage-correlation thresholds are tuned to
+# that 24h window.
 SMOKE_CONFIG = GeneratorConfig(
     num_meters=500,
     time_acceleration=900.0,
+    interval_seconds=900,
     seed=7,
     neutral_fault_rate=0.05,
     ev_burst_probability=1.0,  # force EV bursts so the signal is present
@@ -121,6 +134,30 @@ def test_num_meters_and_acceleration_are_config() -> None:
     assert len(Topology.build(big).meters) == 37
 
 
+def test_interval_seconds_cli_arg_wires_into_config() -> None:
+    """--interval-seconds flows into GeneratorConfig.interval_seconds and is the
+    interval stamped on emitted messages (full-scale run uses 300 s / 5-min)."""
+    args = build_arg_parser().parse_args(
+        ["--num-meters", "5", "--interval-seconds", "300", "batch", "--num-intervals", "1"]
+    )
+    config = _build_config_from_args(args)
+    assert config.interval_seconds == 300
+    msg = next(iter_messages(config, max_messages=1))
+    assert msg["interval_seconds"] == 300
+
+
+def test_full_scale_defaults() -> None:
+    """The library defaults reflect the full-scale 1M-meter / 5-min run."""
+    assert DEFAULT_INTERVAL_SECONDS == 300
+    cfg = GeneratorConfig()
+    assert cfg.num_meters == 1_000_000
+    assert cfg.interval_seconds == 300
+    # CLI defaults stay in sync with the dataclass defaults.
+    args = build_arg_parser().parse_args(["batch"])
+    assert args.num_meters == 1_000_000
+    assert args.interval_seconds == 300
+
+
 def test_run_batch_writes_ndjson(tmp_path) -> None:
     out_file = tmp_path / "batch.ndjson"
     with out_file.open("w") as fh:
@@ -166,9 +203,12 @@ def test_same_transformer_voltages_more_correlated_than_different() -> None:
     """
     # A modest fleet over a full simulated day. Common-mode signal at its
     # default magnitude so the correlated component dominates per-meter noise.
+    # interval_seconds pinned to 15-min so 96 intervals == 24h (the window the
+    # correlation thresholds below are tuned against).
     config = GeneratorConfig(
         num_meters=1500,
         seed=11,
+        interval_seconds=900,
         transformer_common_mode_v=3.0,
         ev_burst_probability=0.0,  # keep load noise low so the test is about voltage
     )
@@ -213,6 +253,7 @@ def test_common_mode_disabled_is_deterministic_and_uncorrelated() -> None:
     config = GeneratorConfig(
         num_meters=800,
         seed=11,
+        interval_seconds=900,  # 15-min canonical so 96 intervals == 24h
         transformer_common_mode_v=0.0,
         ev_burst_probability=0.0,
     )
@@ -237,7 +278,9 @@ def test_common_mode_disabled_is_deterministic_and_uncorrelated() -> None:
 def test_voltages_stay_in_realistic_band_with_common_mode() -> None:
     """The ±10 % sag/swell band (207-253 V) must remain sensible with the
     common-mode signal added on top of the per-phase variation."""
-    config = GeneratorConfig(num_meters=600, seed=11, transformer_common_mode_v=3.0)
+    config = GeneratorConfig(
+        num_meters=600, seed=11, interval_seconds=900, transformer_common_mode_v=3.0
+    )
     extreme = 0
     total = 0
     for msg in iter_messages(config, max_messages=config.num_meters * 32):
