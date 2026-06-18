@@ -31,14 +31,29 @@ This is a generic "smart metering data platform" prototype.
 
 ## 2. Scale model
 
-- **Conceptual target:** ~1,000,000 smart meters, 15-minute interval reads
-  ⇒ 96 reads/meter/day ⇒ ~96M interval rows/day.
-- **Live prototype scale:** a **scaled live simulation** of ~25,000 meters
-  streaming at an accelerated clock. The run-rate cost estimator then
-  **extrapolates** observed per-row / per-GB economics up to the full 1M-meter
-  figure. Never attempt to stream the full 1M live.
-- Generator MUST expose `num_meters` and a time-acceleration factor as config
-  so the live scale is tunable without code changes.
+- **Full-scale target (approved, now the default run):** ~1,000,000 smart
+  meters at a **5-minute** interval cadence ⇒ 288 reads/meter/day ⇒ ~288M
+  interval rows/day. The platform runs this **at true scale** so real
+  Databricks cost can be **measured** from `system.billing` rather than
+  extrapolated — DBU/cost is not linear in scale, so a measured run is the
+  ground truth.
+- **Bounded full-scale sample:** the generator job streams 1M meters at 5-min
+  but is bounded by `--max-intervals` (default 12 ⇒ ~1 simulated hour ⇒ ~12M
+  rows) so the job terminates cleanly and produces a meaningful, real-cost
+  volume sample without writing an absurd amount of data. Adjustable per run.
+- **Cadence is configurable:** 15-minute reads remain a fully supported cadence
+  via `--interval-seconds 900` (the canonical AMI cadence). The interval is
+  preserved per-row as `interval_seconds`, and all downstream energy→power
+  (Wh→kW) conversions use `3600 / interval_seconds`, so mixed cadences convert
+  correctly.
+- **Legacy extrapolation path:** the run-rate cost estimator can still
+  **extrapolate** observed per-row / per-GB economics from a smaller scaled live
+  simulation (e.g. ~25,000 meters) up to the 1M-meter figure; this remains
+  available but is no longer the primary cost methodology now that the
+  full-scale run is measured directly.
+- Generator MUST expose `num_meters`, `interval_seconds`, and a
+  time-acceleration factor as config so scale and cadence are tunable without
+  code changes.
 
 ---
 

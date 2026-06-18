@@ -144,6 +144,20 @@ def test_fleet_summary_shape(backend) -> None:  # type: ignore[no-untyped-def]
     assert 49.0 < fs.avg_frequency_hz < 51.0
 
 
+def test_fleet_summary_export_kw_unchanged_for_15min_mock(backend) -> None:  # type: ignore[no-untyped-def]
+    """The cadence-aware Wh->kW refactor must not change mock numbers.
+
+    The mock fixture is 15-min (interval_seconds=900), so 3600/interval_seconds
+    == 4: the cadence-aware export_kw must equal the legacy hardcoded x4 result.
+    """
+    fs = backend.fleet_summary()
+    df = backend._intervals_df()
+    latest_df = df[df["event_ts"] == df["event_ts"].max()]
+    scale = backend._config.mock_num_meters / max(backend._num_meters, 1)
+    legacy_export_kw = float(latest_df["energy_export_wh"].sum() * 4 / 1000.0 * scale)
+    assert abs(fs.total_export_kw - legacy_export_kw) < 1e-9
+
+
 def test_load_curve_columns_and_window(backend) -> None:  # type: ignore[no-untyped-def]
     lc = backend.load_curve(hours=24)
     assert list(lc.columns) == [

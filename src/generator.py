@@ -45,7 +45,11 @@ from schema import PHASE_COUNT
 # --- Physical constants for a 50 Hz / 230 V (single-phase nominal) grid -------
 NOMINAL_VOLTAGE_V = 230.0
 NOMINAL_FREQUENCY_HZ = 50.0
-DEFAULT_INTERVAL_SECONDS = 900  # 15-minute reads (CONTRACT.md §2)
+# Full-scale simulation default: 5-minute (300 s) reads. The interval-message
+# schema (CONTRACT.md §2 / src/schema.py) accepts any interval_seconds >= 1; the
+# canonical AMI cadence is 15-minute, but the full-scale 1M-meter run streams at
+# 5-minute resolution. Override per run with --interval-seconds.
+DEFAULT_INTERVAL_SECONDS = 300  # 5-minute reads (full-scale default)
 FIRMWARE_POOL = ("v3.1.0", "v3.2.1", "v3.2.4", "v4.0.0")
 
 # Soft maximum for the per-transformer common-mode magnitude. Above this, the
@@ -74,9 +78,13 @@ class GeneratorConfig:
     hardcoded in the emission path) per CONTRACT.md §2.
     """
 
-    num_meters: int = 25_000
+    # Full-scale fleet default (1M meters). Override with --num-meters; the
+    # generator emission path never hardcodes this (CONTRACT.md §2).
+    num_meters: int = 1_000_000
     # Wall-clock seconds are multiplied by this to advance the simulated clock.
-    # 1.0 = real time; 900.0 = one 15-min interval per simulated second.
+    # 1.0 = real time; 900.0 = one 15-min interval per simulated second. At 1M
+    # meters generation (not the real-time delay) is the bottleneck, so this
+    # acceleration is effectively moot but kept as-is for smaller runs.
     time_acceleration: float = 900.0
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     seed: int = 42
@@ -229,7 +237,21 @@ class TransformerProfile:
 
 @dataclass
 class Topology:
-    """Deterministic meter -> grid-hierarchy assignment."""
+    """Deterministic meter -> grid-hierarchy assignment.
+
+    Scale note (full-scale = 1M meters): the build is strictly **O(num_meters)**
+    in both time and memory -- a single pass appends one ``MeterSpec`` per meter
+    and transformer lookups/inserts are O(1) dict ops, with the transformer set
+    bounded by the fan-out product (num_regions * substations * feeders *
+    transformers, 2304 by default), independent of num_meters. There is no
+    per-meter scan of the meter or transformer collections, so nothing is
+    quadratic. The dominant cost at 1M is holding ~1M frozen ``MeterSpec``
+    objects resident on the driver (order ~hundreds of MB) -- which is why the
+    generator task runs on a memory-optimized driver (see generator_ingest.yml).
+    Emission (iter_messages / run_stream) is likewise O(num_meters) per interval
+    and streams one JSON line at a time to disk, so peak memory is the meters
+    list, not the per-interval output (~1M lines / ~0.5 GB written incrementally).
+    """
 
     config: GeneratorConfig
     meters: list[MeterSpec] = field(default_factory=list)
@@ -588,7 +610,7 @@ def _build_config_from_args(args: argparse.Namespace) -> GeneratorConfig:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--num-meters", type=int, default=25_000)
+    parser.add_argument("--num-meters", type=int, default=1_000_000)
     parser.add_argument("--time-acceleration", type=float, default=900.0)
     parser.add_argument("--interval-seconds", type=int, default=DEFAULT_INTERVAL_SECONDS)
     parser.add_argument("--seed", type=int, default=42)
