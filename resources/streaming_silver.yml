@@ -28,11 +28,6 @@ resources:
         project: smart-metering
       tasks:
         - task_key: stream_silver
-          # Same project wheel as the medallion tasks: puts the `analytics`
-          # package (+ numpy/pandas) on the cluster so `from analytics...`
-          # imports resolve, including the reused build_silver.
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
@@ -47,26 +42,17 @@ resources:
               layer: silver
               use_case: streaming_silver
               component: stream_silver
-          # python_wheel_task (not spark_python_task): the loose entry file also
-          # lives inside the attached wheel as analytics.jobs.silver_stream, and
-          # the file-path validator cannot reconcile the synced loose .py against
-          # the site-packages copy (-> INVALID_RUN_CONFIGURATION).
-          #
-          # package_name MUST be an importable module in the wheel -- the task
-          # imports it as a precondition, then runs $package_name.$entry_point.
-          # The distribution name (smart_metering_data_platform) is NOT importable
-          # (top_level.txt = analytics, generator, ingest_bronze, schema), so it
-          # dies with 'unexpected error ... importing the Python wheel'. Point
-          # package_name at the entry module's import path + entry_point at main().
-          python_wheel_task:
-            package_name: analytics.jobs.silver_stream
-            entry_point: main
-            parameters:
-              - "--bronze-table"
-              - "${var.catalog}.${var.schema}.bronze_meter_raw"
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
-              - "--checkpoint-path"
-              - "${var.silver_checkpoint_path}"
-              - "--trigger"
-              - "30 seconds"
+          # notebook_task (was python_wheel_task): the notebook reads its widgets,
+          # adds the bundle-synced files root to sys.path, and calls
+          # analytics.jobs.silver_stream.main() -- so the `analytics` package is
+          # imported straight from the synced workspace files (no project wheel),
+          # and any exception surfaces in the notebook cell (inspectable in the
+          # workspace UI). The old CLI flags map 1:1 onto base_parameters, which the
+          # notebook reads via dbutils.widgets and reassembles into the module's argv.
+          notebook_task:
+            notebook_path: ../notebooks/silver_stream.py
+            base_parameters:
+              bronze_table: "${var.catalog}.${var.schema}.bronze_meter_raw"
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+              checkpoint_path: "${var.silver_checkpoint_path}"
+              trigger: "30 seconds"

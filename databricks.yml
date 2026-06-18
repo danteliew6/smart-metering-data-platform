@@ -4,11 +4,13 @@ bundle:
 include:
   - resources/*.yml
 
-# Build the project wheel so the medallion jobs can `import analytics` (+ its
-# numpy/pandas deps) on a fresh job cluster. The wheel packages both the src/
-# modules and the analytics/ package (see pyproject [tool.setuptools]); each
-# spark_python_task references it via `libraries: [- whl: ...]`. Built with uv
-# to match the rest of the project's tooling.
+# Project wheel build. The medallion / streaming / cost-snapshot jobs no longer
+# depend on this wheel -- they were converted to notebook_task, and each notebook
+# imports the `analytics` package directly from the bundle-synced workspace files
+# (sys.path bootstrap in notebooks/*.py), so the analytics code stays the single
+# source of truth without a wheel. The build is retained because it is harmless
+# (nothing else references the artifact today) and keeps a packaged wheel handy
+# for ad-hoc/local use; it can be removed if a wheel is never needed again.
 artifacts:
   analytics_wheel:
     type: whl

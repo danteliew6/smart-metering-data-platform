@@ -24,11 +24,6 @@ resources:
       tasks:
         # Silver: parse/type/dedup bronze_meter_raw -> silver_interval + dim.
         - task_key: build_silver
-          # The project wheel (artifacts.analytics_wheel) puts the `analytics`
-          # package + numpy/pandas on the cluster so the `from analytics...`
-          # imports resolve. Same library on every task below.
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
@@ -42,31 +37,23 @@ resources:
               layer: silver
               use_case: _silver_etl
               component: build_silver
-          # python_wheel_task (not spark_python_task): the loose entry file also
-          # lives inside the attached wheel, and the file-path validator cannot
-          # reconcile the synced loose .py against the site-packages copy
-          # (-> INVALID_RUN_CONFIGURATION).
-          #
-          # package_name MUST be an importable module in the wheel -- the task
-          # imports it as a precondition, then runs $package_name.$entry_point.
-          # The distribution name (smart_metering_data_platform) is NOT importable
-          # (top_level.txt = analytics, generator, ingest_bronze, schema), so it
-          # dies with 'unexpected error ... importing the Python wheel'. Every
-          # task below points package_name at its entry module's import path and
-          # entry_point at that module's main().
-          python_wheel_task:
-            package_name: analytics.jobs.silver_interval
-            entry_point: main
-            parameters:
-              - "--bronze-table"
-              - "${var.catalog}.${var.schema}.bronze_meter_raw"
+          # notebook_task (was python_wheel_task): the notebook reads its widgets,
+          # adds the bundle-synced files root to sys.path, and calls
+          # analytics.jobs.silver_interval.main() -- so the `analytics` package is
+          # imported straight from the synced workspace files (no project wheel),
+          # and any exception surfaces in the notebook cell (inspectable in the
+          # workspace UI). Every task below follows the same pattern; the old CLI
+          # flags map 1:1 onto base_parameters that the notebook reads via
+          # dbutils.widgets and reassembles into the module's argv.
+          notebook_task:
+            notebook_path: ../notebooks/silver_interval.py
+            base_parameters:
+              bronze_table: "${var.catalog}.${var.schema}.bronze_meter_raw"
 
         # Gold use-case 1: neutral-integrity fault detection.
         - task_key: gold_neutral_integrity
           depends_on:
             - task_key: build_silver
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
@@ -80,12 +67,10 @@ resources:
               layer: gold
               use_case: neutral_integrity
               component: gold_neutral_integrity
-          python_wheel_task:
-            package_name: analytics.jobs.gold_neutral_integrity
-            entry_point: main
-            parameters:
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
+          notebook_task:
+            notebook_path: ../notebooks/gold_neutral_integrity.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # Gold use-case 2: transformer aggregation + overload/imbalance flags.
         # NOTE: use_case tag is 'transformer_aggregation' (the cost_model key),
@@ -93,8 +78,6 @@ resources:
         - task_key: gold_transformer_load
           depends_on:
             - task_key: build_silver
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
@@ -108,19 +91,15 @@ resources:
               layer: gold
               use_case: transformer_aggregation
               component: gold_transformer_load
-          python_wheel_task:
-            package_name: analytics.jobs.gold_transformer_load
-            entry_point: main
-            parameters:
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
+          notebook_task:
+            notebook_path: ../notebooks/gold_transformer_load.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # Gold use-case 3: EV / PV detection.
         - task_key: gold_ev_pv_detection
           depends_on:
             - task_key: build_silver
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
@@ -134,19 +113,15 @@ resources:
               layer: gold
               use_case: ev_pv_detection
               component: gold_ev_pv_detection
-          python_wheel_task:
-            package_name: analytics.jobs.gold_ev_pv_detection
-            entry_point: main
-            parameters:
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
+          notebook_task:
+            notebook_path: ../notebooks/gold_ev_pv_detection.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # Gold use-case 4: grid topology mapping (voltage-correlation clusters).
         - task_key: gold_grid_topology
           depends_on:
             - task_key: build_silver
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
@@ -160,25 +135,22 @@ resources:
               layer: gold
               use_case: grid_topology_mapping
               component: gold_grid_topology
-          python_wheel_task:
-            package_name: analytics.jobs.gold_grid_topology
-            entry_point: main
-            parameters:
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
+          notebook_task:
+            notebook_path: ../notebooks/gold_grid_topology.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # ML: train the supervised EV/PV classifier on Silver (device_type is
         # free ground-truth) and register it to the UC Model Registry.
         - task_key: train_ev_pv
           depends_on:
             - task_key: build_silver
-          # Same project wheel as every task above (puts `analytics` + numpy/
-          # pandas on the cluster). The ML extras (scikit-learn, mlflow) are
-          # optional deps of the wheel, so they are attached explicitly here --
-          # a bare `- whl:` install does not pull optional-dependency groups, and
-          # this runs on the standard (non-ML) analytics cluster.
+          # No project wheel: the notebook imports `analytics` from the synced
+          # bundle files (numpy/pandas ship with DBR 15.4). Only the ML extras --
+          # scikit-learn (the model) and mlflow (logging + UC Model Registry) --
+          # are attached as PyPI cluster libraries, since this runs on the standard
+          # (non-ML) analytics runtime where they are not guaranteed by default.
           libraries:
-            - whl: ../dist/*.whl
             - pypi:
                 package: "scikit-learn>=1.3"
             - pypi:
@@ -196,12 +168,10 @@ resources:
               layer: ml
               use_case: ev_pv_detection
               component: train_ev_pv
-          python_wheel_task:
-            package_name: analytics.ml.train_ev_pv
-            entry_point: main
-            parameters:
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
+          notebook_task:
+            notebook_path: ../notebooks/train_ev_pv.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # ML: batch-score the latest registered model -> gold_ev_pv_predictions.
         # Runs after training so it always picks up a freshly registered version.
@@ -211,8 +181,11 @@ resources:
             # this scores, and build_silver produces the silver_interval it reads
             # (a direct dependency, not just transitive through train_ev_pv).
             - task_key: train_ev_pv
+          # No project wheel: the notebook imports `analytics` from the synced
+          # bundle files (numpy/pandas ship with DBR 15.4). scikit-learn + mlflow
+          # are attached as PyPI cluster libraries to load + run the registered
+          # model on the standard (non-ML) analytics runtime.
           libraries:
-            - whl: ../dist/*.whl
             - pypi:
                 package: "scikit-learn>=1.3"
             - pypi:
@@ -230,9 +203,7 @@ resources:
               layer: ml
               use_case: ev_pv_detection
               component: score_ev_pv
-          python_wheel_task:
-            package_name: analytics.jobs.gold_ev_pv_predictions
-            entry_point: main
-            parameters:
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
+          notebook_task:
+            notebook_path: ../notebooks/score_ev_pv.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
