@@ -41,12 +41,17 @@ BRONZE_TABLE = f"{CATALOG}.{SCHEMA}.bronze_meter_raw"
 # the CLI / job config for local runs.
 DEFAULT_SOURCE_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/landing/meter_raw"
 DEFAULT_CHECKPOINT_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/checkpoints/bronze_meter_raw"
+# Auto Loader schema/metadata location. Kept separate from the writeStream
+# checkpointLocation (Auto Loader stores its own schema + rescued-data state
+# here) but co-located under the same checkpoints volume.
+DEFAULT_SCHEMA_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/checkpoints/bronze_meter_raw_schema"
 
 
 @dataclass(frozen=True)
 class IngestConfig:
     source_path: str = DEFAULT_SOURCE_PATH
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH
+    schema_path: str = DEFAULT_SCHEMA_PATH
     target_table: str = BRONZE_TABLE
     # "30 seconds" for micro-batch cadence, or "once"/"availableNow" for a
     # bounded backfill of whatever files are present.
@@ -58,19 +63,26 @@ class IngestConfig:
 def build_bronze_stream(spark: SparkSession, config: IngestConfig):  # type: ignore[name-defined] # noqa: F821
     """Return the streaming DataFrame to be written to Bronze.
 
-    Reads raw text lines and decorates them with ingest metadata. Kept separate
-    from ``run`` so it can be unit-tested against a local SparkSession.
+    Reads raw text lines via Databricks Auto Loader (``cloudFiles``) and
+    decorates them with ingest metadata. Auto Loader is resilient to the file
+    source's partial-read failure mode (``[FAILED_READ_FILE.NO_HINT]``): it
+    tracks discovered files in its own schema/metadata location and retries
+    cleanly, rather than the raw ``format("text")`` stream choking on a file
+    whose bytes were not yet fully visible. Kept separate from ``run`` so it can
+    be unit-tested against a local SparkSession.
     """
     from pyspark.sql.functions import (
         col,
         current_timestamp,
         get_json_object,
-        input_file_name,
     )
 
     raw = (
-        spark.readStream.format("text")
-        .option("maxFilesPerTrigger", config.max_files_per_trigger)
+        spark.readStream.format("cloudFiles")
+        .option("cloudFiles.format", "text")
+        .option("cloudFiles.schemaLocation", config.schema_path)
+        # Cap files per micro-batch (Auto Loader's own option name).
+        .option("cloudFiles.maxFilesPerTrigger", config.max_files_per_trigger)
         .load(config.source_path)
     )
 
@@ -81,7 +93,9 @@ def build_bronze_stream(spark: SparkSession, config: IngestConfig):  # type: ign
         # well-formed rows.
         get_json_object(col("value"), "$.ingest_uuid").alias("ingest_uuid"),
         current_timestamp().alias("ingest_ts"),
-        input_file_name().alias("source_file"),
+        # Auto Loader exposes the source file path via the _metadata column
+        # (equivalent to the previous input_file_name()).
+        col("_metadata.file_path").alias("source_file"),
     )
 
 
@@ -145,6 +159,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-path", default=DEFAULT_SOURCE_PATH)
     parser.add_argument("--checkpoint-path", default=DEFAULT_CHECKPOINT_PATH)
+    parser.add_argument(
+        "--schema-path",
+        default=DEFAULT_SCHEMA_PATH,
+        help="Auto Loader schema/metadata location (cloudFiles.schemaLocation)",
+    )
     parser.add_argument("--target-table", default=BRONZE_TABLE)
     parser.add_argument(
         "--trigger",
@@ -161,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         IngestConfig(
             source_path=args.source_path,
             checkpoint_path=args.checkpoint_path,
+            schema_path=args.schema_path,
             target_table=args.target_table,
             trigger=args.trigger,
             max_files_per_trigger=args.max_files_per_trigger,

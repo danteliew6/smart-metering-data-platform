@@ -40,5 +40,11 @@ resources:
               layer: serving
               use_case: _cost_ops
               component: cost_snapshot
-          spark_python_task:
-            python_file: ../analytics/jobs/cost_snapshot.py
+          # python_wheel_task (not spark_python_task): the loose entry file also
+          # lives inside the attached wheel as analytics.jobs.cost_snapshot, and
+          # the file-path validator cannot reconcile the synced loose .py against
+          # the site-packages copy (-> INVALID_RUN_CONFIGURATION). Invoke the
+          # console-script entry point installed from the wheel instead.
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-cost-snapshot
