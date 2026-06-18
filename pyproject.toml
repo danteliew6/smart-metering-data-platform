@@ -86,6 +86,7 @@ smart-metering-gold-ev-pv-detection = "analytics.jobs.gold_ev_pv_detection:main"
 smart-metering-gold-grid-topology = "analytics.jobs.gold_grid_topology:main"
 smart-metering-train-ev-pv = "analytics.ml.train_ev_pv:main"
 smart-metering-score-ev-pv = "analytics.jobs.gold_ev_pv_predictions:main"
+smart-metering-cost-snapshot = "analytics.jobs.cost_snapshot:main"
 
 [tool.setuptools]
 py-modules = ["generator", "ingest_bronze", "schema"]
