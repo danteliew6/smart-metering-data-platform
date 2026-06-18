@@ -74,10 +74,16 @@ smart-meter-generator = "generator:main"
 smart-meter-bronze-ingest = "ingest_bronze:main"
 cost-estimator = "cost_model.estimator:_cli"
 smart-metering-app = "app.main:main"
-# Medallion job entry points, driven via python_wheel_task (not loose-file
-# spark_python_task) so the job's file-path validator never has to reconcile a
-# synced loose .py against the same module inside the installed wheel
-# (-> INVALID_RUN_CONFIGURATION). Each target module already exposes main().
+# Medallion job entry modules, exposed here as convenience console scripts.
+# NOTE: the Jobs (resources/*.yml) do NOT invoke these console-script names.
+# A python_wheel_task imports its `package_name` as a precondition, and the
+# distribution name (smart_metering_data_platform) is NOT an importable module
+# in the wheel (top_level.txt = analytics, generator, ingest_bronze, schema) --
+# importing it fails with 'unexpected error ... importing the Python wheel'. So
+# each task instead sets package_name to the module's import path and
+# entry_point to `main`, and python_wheel_task runs $package_name.$entry_point.
+# These scripts are retained only as harmless local CLIs; each target module
+# already exposes main().
 smart-metering-silver-stream = "analytics.jobs.silver_stream:main"
 smart-metering-silver-interval = "analytics.jobs.silver_interval:main"
 smart-metering-gold-neutral-integrity = "analytics.jobs.gold_neutral_integrity:main"
