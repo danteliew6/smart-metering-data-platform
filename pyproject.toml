@@ -130,6 +130,14 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["cost_model", "app", "analytics", "generator", "ingest_bronze", "schema"]
 
+# Databricks notebook-source files (notebooks/*.py) are not ordinary modules:
+# each `# COMMAND ----------` cell is independent, so the `from analytics... import
+# main` import legitimately lives in a later cell (E402), and `dbutils` is injected
+# by the Databricks runtime rather than imported (F821). Every other lint rule
+# (unused imports, isort, bugbear, ...) still applies to the notebooks.
+[tool.ruff.lint.per-file-ignores]
+"notebooks/*" = ["E402", "F821"]
+
 [tool.black]
 line-length = 100
 target-version = ["py310"]

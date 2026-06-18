@@ -29,6 +29,16 @@ from __future__ import annotations
 import argparse
 from typing import TYPE_CHECKING
 
+# Pure string-building, no pandas/pyspark/analytics-runtime deps -> safe to
+# import at module top (the source of truth for the shared attribution SQL).
+from analytics.jobs.cost_attribution_sql import (
+    BILLING_LIST_PRICES,
+    BILLING_USAGE,
+    PRICE_WINDOW_SENTINEL,
+    PROJECT_TAG,
+    attributed_cte,
+)
+
 if TYPE_CHECKING:  # import only for type-checkers, never at module runtime
     import pandas as pd
 
@@ -43,15 +53,14 @@ _GOLD_COST_ATTRIBUTION_DAILY = (
     "dante_classic_stable_catalog.smart_metering.gold_cost_attribution_daily"
 )
 
-# Constant isolation filter -- the tag every smart-metering cluster carries.
-PROJECT_TAG = "smart-metering"
-
-# Far-future sentinel closing an open-ended price window (price_end_time NULL).
-PRICE_WINDOW_SENTINEL = "2999-01-01"
-
-# Source system tables.
-BILLING_USAGE = "system.billing.usage"
-BILLING_LIST_PRICES = "system.billing.list_prices"
+# Re-exported for backwards compatibility (callers/tests import these names from
+# here); the source of truth is analytics.jobs.cost_attribution_sql.
+__all__ = [
+    "BILLING_LIST_PRICES",
+    "BILLING_USAGE",
+    "PRICE_WINDOW_SENTINEL",
+    "PROJECT_TAG",
+]
 
 # App-facing output schema -- order matters (the app mirrors this contract).
 COST_ATTRIBUTION_COLUMNS: tuple[str, ...] = (
@@ -81,29 +90,22 @@ def build_snapshot_query(
     literals; both are validated to contain no quote characters so a tagged
     value can never break out of the literal (these are operator-supplied, not
     end-user input, but the guard keeps the builder honest and testable).
+
+    The priced CTE comes from :func:`analytics.jobs.cost_attribution_sql.attributed_cte`,
+    which keys on ``custom_tags['use_case']`` -- the cluster tag on classic
+    compute (the medallion + streaming tasks) and the job tag on the serverless
+    single-task cost_snapshot job. See that module for details.
     """
     _validate_literal("target_date", target_date)
     _validate_literal("project", project)
+    ctes = attributed_cte(
+        project=project,
+        date_predicate=f"u.usage_date = DATE '{target_date}'",
+        usage_table=usage_table,
+        list_prices_table=list_prices_table,
+    )
     return (
-        "WITH priced AS (\n"
-        "  SELECT\n"
-        "    u.usage_date,\n"
-        "    u.custom_tags['use_case'] AS use_case,\n"
-        "    u.custom_tags['layer'] AS layer,\n"
-        "    u.sku_name,\n"
-        "    u.usage_unit,\n"
-        "    u.usage_quantity,\n"
-        "    u.usage_quantity * lp.pricing.default AS cost_usd\n"
-        f"  FROM {usage_table} u\n"
-        f"  LEFT JOIN {list_prices_table} lp\n"
-        "    ON u.sku_name = lp.sku_name\n"
-        "   AND u.usage_unit = lp.usage_unit\n"
-        "   AND u.usage_end_time >= lp.price_start_time\n"
-        "   AND u.usage_end_time < COALESCE(lp.price_end_time, "
-        f"TIMESTAMP '{PRICE_WINDOW_SENTINEL}')\n"
-        f"  WHERE u.custom_tags['project'] = '{project}'\n"
-        f"    AND u.usage_date = DATE '{target_date}'\n"
-        ")\n"
+        f"{ctes}\n"
         "SELECT\n"
         "  usage_date,\n"
         "  COALESCE(use_case, '(untagged)') AS use_case,\n"

@@ -17,11 +17,27 @@ from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
 def test_live_queries_load_and_share_priced_cte() -> None:
     for name in ("total", "by_use_case", "by_use_case_x_sku"):
         sql = query.load_query(name)
+        # Shared priced CTE keying on custom_tags (cluster tag on classic, job tag
+        # on the serverless cost_snapshot).
         assert "WITH priced AS (" in sql
         assert "u.custom_tags['project'] = 'smart-metering'" in sql
         assert "u.usage_quantity * lp.pricing.default AS cost_usd" in sql
         assert "COALESCE(lp.price_end_time, TIMESTAMP '2999-01-01')" in sql
+        # Serverless per-task identity fallbacks were dropped with Option C.
+        assert "notebook_path" not in sql
         assert ":start" in sql and ":end" in sql
+
+
+def test_live_queries_match_generator() -> None:
+    # The committed .sql files must equal the canonical generator output, so a
+    # stale file (e.g. after the attribution map changes) fails CI. Regenerate
+    # with `python -m cost_attribution._generate_sql`.
+    from cost_attribution import _generate_sql
+
+    for name, fname in _generate_sql.FILES.items():
+        assert query.load_query(name) == _generate_sql.build_query(
+            name
+        ), f"{fname} is stale; run `python -m cost_attribution._generate_sql`"
 
 
 def test_live_query_shapes_differ() -> None:

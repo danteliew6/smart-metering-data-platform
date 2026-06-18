@@ -24,8 +24,49 @@ Every cluster in `resources/*.yml` carries four custom tags:
 | `component` | the `task_key` | finest grain (one task) |
 
 A coarse job-level `tags: { project: smart-metering }` block is set on each job
-as a fallback, but the **cluster-level** `custom_tags` are what carry `use_case`
-into `system.billing.usage.custom_tags`.
+as a fallback, but for **classic** compute the **cluster-level** `custom_tags`
+are what carry `use_case` into `system.billing.usage.custom_tags`.
+
+### Compute model & attribution (Option C)
+
+The compute policy is **serverless for batch, classic for streaming** — with one
+deliberate exception driven by cost attribution. Compute per job:
+
+| Job / task | Compute | `use_case` tag source |
+|---|---|---|
+| `medallion_analytics` — all 7 tasks | **CLASSIC**, task-scoped autoscaling `new_cluster` | cluster `custom_tags` |
+| `stream_silver` (streaming upsert) | **CLASSIC**, fixed-size `new_cluster` | cluster `custom_tags` |
+| `bronze_ingest` / `generate_stream` | **CLASSIC** `new_cluster` | cluster `custom_tags` |
+| `cost_snapshot` | **SERVERLESS** (single task) | job-level `tags` |
+
+**Why `medallion_analytics` is classic (Option C).** Serverless was evaluated and
+reverted for these seven tasks. Verified against this workspace's
+`system.billing.usage`: serverless **job** usage exposes `job_id` / `job_run_id`
+/ `job_name` and job-level `custom_tags`, but **no per-task identity**
+(`usage_metadata.notebook_path`, `run_name`, and any task key are **NULL for all
+job usage**). Job-level `tags` are job-wide, so a single multi-task job cannot
+encode a per-task `use_case` on serverless — its seven tasks could only be
+attributed at *job* granularity. Putting them back on **classic task-scoped
+clusters** restores **full per-use_case fidelity**: each task's cluster carries
+its own `custom_tags`, exactly the granularity-fix below. (The batch clusters are
+sized up — memory-optimized `r5d.2xlarge`, autoscaling 2→8 — since batch can
+autoscale, unlike the fixed-size streaming upsert.)
+
+**Why `cost_snapshot` is serverless.** It is a **single-task, single-use_case**
+job, so its job-level `tags` carry the full `{project, layer, use_case: _cost_ops,
+component}` taxonomy, and **job tags propagate into
+`system.billing.usage.custom_tags` for serverless jobs** (verified). So it is
+fully per-use_case attributable on serverless with no per-task identity needed.
+
+**Net attribution path.** Every workload — classic (cluster tags) and the lone
+serverless job (job tags) — populates `custom_tags`, so the shared SQL
+(`analytics/jobs/cost_attribution_sql.py`, reused by the daily snapshot and the
+three ad-hoc `.sql` files) keys uniformly on `custom_tags['use_case']`, isolated
+by `custom_tags['project'] = 'smart-metering'`. There is **no `(untagged)` /
+bucketed line** for our workloads — per-use_case attribution is complete.
+
+> Whenever that shared CTE changes, regenerate the `.sql` files with
+> `python -m cost_attribution._generate_sql` (a test asserts they stay in sync).
 
 ### Granularity fix — one cluster per use-case
 
@@ -35,6 +76,11 @@ per-`use_case` billing is **impossible** to recover. This branch gives every
 task its **own** task-scoped `new_cluster` (same spark version / node type /
 workers / libraries as before) carrying its own `use_case` tag, so each
 use-case's DBUs land on a distinctly-tagged cluster.
+
+> This per-cluster, per-use_case tagging applies to **every classic task** — the
+> seven `medallion_analytics` tasks, `stream_silver`, and bronze/generator. Only
+> the single-task `cost_snapshot` is serverless (attributed via job tags); see
+> _Compute model & attribution (Option C)_ above.
 
 ### Tagged workloads
 
@@ -50,6 +96,12 @@ use-case's DBUs land on a distinctly-tagged cluster.
 | medallion_analytics | `train_ev_pv` | ml | `ev_pv_detection` | train_ev_pv |
 | medallion_analytics | `score_ev_pv` | ml | `ev_pv_detection` | score_ev_pv |
 | cost_snapshot | `cost_snapshot` | serving | `_cost_ops` | cost_snapshot |
+
+The `use_case` / `layer` columns above are the **canonical** attribution for
+each task, carried into `system.billing.usage.custom_tags` by the task's classic
+cluster `custom_tags` — except `cost_snapshot`, which is serverless and carries
+the same taxonomy via its job-level `tags`. See _Compute model & attribution
+(Option C)_ above.
 
 Notes:
 - `transformer_load`'s tag value is **`transformer_aggregation`** — it matches

@@ -38,11 +38,17 @@ def test_query_prices_within_effective_window() -> None:
 
 def test_query_groups_and_extracts_tags() -> None:
     sql = build_snapshot_query("2026-06-15")
+    # Attribution keys on custom_tags['use_case'] -- cluster tag on classic
+    # (medallion/streaming), job tag on the serverless cost_snapshot.
     assert "u.custom_tags['use_case'] AS use_case" in sql
     assert "u.custom_tags['layer'] AS layer" in sql
     assert "GROUP BY usage_date, use_case, layer, sku_name, usage_unit" in sql
     # snapshot_ts is stamped in Spark, NOT in the SQL.
     assert "snapshot_ts" not in sql
+    # The serverless-only per-task identity fallbacks were dropped with Option C
+    # (medallion is classic again -> full per-use_case fidelity via cluster tags).
+    assert "notebook_path" not in sql
+    assert "_medallion_serverless_batch" not in sql
 
 
 def test_query_honors_custom_project() -> None:

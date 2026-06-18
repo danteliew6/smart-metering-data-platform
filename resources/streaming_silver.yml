@@ -28,45 +28,37 @@ resources:
         project: smart-metering
       tasks:
         - task_key: stream_silver
-          # Same project wheel as the medallion tasks: puts the `analytics`
-          # package (+ numpy/pandas) on the cluster so `from analytics...`
-          # imports resolve, including the reused build_silver.
-          libraries:
-            - whl: ../dist/*.whl
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
             data_security_mode: SINGLE_USER
             single_user_name: ${workspace.current_user.userName}
             spark_version: "15.4.x-scala2.12"
-            node_type_id: "m5d.large"
+            # Sized for the 1M-meter workload: each 30s micro-batch parses + dedups
+            # ~1M rows and MERGEs them (keep-last on meter_id+event_ts) into a
+            # silver_interval that grows into the tens of millions of rows -- a
+            # shuffle-heavy, memory-hungry MERGE. Use a memory-optimized r5d type
+            # (NVMe-backed local disk for shuffle/spill) instead of the m5d.large,
+            # at a fixed 8 workers (~256 GiB executor memory total).
+            node_type_id: "r5d.2xlarge"
             # Fixed-size cluster: never autoscale a streaming workload.
-            num_workers: 2
+            num_workers: 8
             custom_tags:
               project: smart-metering
               layer: silver
               use_case: streaming_silver
               component: stream_silver
-          # python_wheel_task (not spark_python_task): the loose entry file also
-          # lives inside the attached wheel as analytics.jobs.silver_stream, and
-          # the file-path validator cannot reconcile the synced loose .py against
-          # the site-packages copy (-> INVALID_RUN_CONFIGURATION).
-          #
-          # package_name MUST be an importable module in the wheel -- the task
-          # imports it as a precondition, then runs $package_name.$entry_point.
-          # The distribution name (smart_metering_data_platform) is NOT importable
-          # (top_level.txt = analytics, generator, ingest_bronze, schema), so it
-          # dies with 'unexpected error ... importing the Python wheel'. Point
-          # package_name at the entry module's import path + entry_point at main().
-          python_wheel_task:
-            package_name: analytics.jobs.silver_stream
-            entry_point: main
-            parameters:
-              - "--bronze-table"
-              - "${var.catalog}.${var.schema}.bronze_meter_raw"
-              - "--silver-table"
-              - "${var.catalog}.${var.schema}.silver_interval"
-              - "--checkpoint-path"
-              - "${var.silver_checkpoint_path}"
-              - "--trigger"
-              - "30 seconds"
+          # notebook_task (was python_wheel_task): the notebook reads its widgets,
+          # adds the bundle-synced files root to sys.path, and calls
+          # analytics.jobs.silver_stream.main() -- so the `analytics` package is
+          # imported straight from the synced workspace files (no project wheel),
+          # and any exception surfaces in the notebook cell (inspectable in the
+          # workspace UI). The old CLI flags map 1:1 onto base_parameters, which the
+          # notebook reads via dbutils.widgets and reassembles into the module's argv.
+          notebook_task:
+            notebook_path: ../notebooks/silver_stream.py
+            base_parameters:
+              bronze_table: "${var.catalog}.${var.schema}.bronze_meter_raw"
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+              checkpoint_path: "${var.silver_checkpoint_path}"
+              trigger: "30 seconds"
