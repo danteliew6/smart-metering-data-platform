@@ -21,7 +21,7 @@ from analytics.jobs.cost_attribution_sql import attributed_cte
 _SQL_DIR = Path(__file__).resolve().parent
 
 # Inclusive date-range predicate bound by the runner (cost_attribution.query).
-_DATE_PREDICATE = "a.usage_date BETWEEN :start AND :end"
+_DATE_PREDICATE = "u.usage_date BETWEEN :start AND :end"
 
 _HEADERS: dict[str, str] = {
     "total": (
@@ -31,9 +31,9 @@ _HEADERS: dict[str, str] = {
         "-- price effective window and sums to a single number. Bind :start and :end as\n"
         "-- DATE strings (YYYY-MM-DD); both bounds are inclusive (BETWEEN).\n"
         "--\n"
-        "-- Attribution covers BOTH classic (cluster custom_tags) and serverless (job-tag /\n"
-        "-- notebook / job_name identity) compute -- see the shared attributed/priced CTEs\n"
-        "-- (analytics/jobs/cost_attribution_sql.py) for the mechanism + serverless limits.\n"
+        "-- Attribution keys on custom_tags['use_case'] -- the cluster tag on classic\n"
+        "-- compute (medallion + streaming + bronze/generator) and the job tag on the\n"
+        "-- serverless single-task cost_snapshot. See analytics/jobs/cost_attribution_sql.py.\n"
         "--\n"
         "-- NOTE: system.billing is NOT real-time (usage rows lag hours / up to a day).\n"
         '-- For the app\'s "previous-day cost" use the logged gold_cost_attribution_daily\n'

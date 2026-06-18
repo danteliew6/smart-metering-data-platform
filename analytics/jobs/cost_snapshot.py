@@ -92,15 +92,15 @@ def build_snapshot_query(
     end-user input, but the guard keeps the builder honest and testable).
 
     The priced CTE comes from :func:`analytics.jobs.cost_attribution_sql.attributed_cte`,
-    which attributes BOTH classic (cluster custom_tags) and serverless (job-tag /
-    notebook / job_name identity) usage to a use_case -- see that module for the
-    serverless attribution mechanism + its documented multi-task-job limitation.
+    which keys on ``custom_tags['use_case']`` -- the cluster tag on classic
+    compute (the medallion + streaming tasks) and the job tag on the serverless
+    single-task cost_snapshot job. See that module for details.
     """
     _validate_literal("target_date", target_date)
     _validate_literal("project", project)
     ctes = attributed_cte(
         project=project,
-        date_predicate=f"a.usage_date = DATE '{target_date}'",
+        date_predicate=f"u.usage_date = DATE '{target_date}'",
         usage_table=usage_table,
         list_prices_table=list_prices_table,
     )

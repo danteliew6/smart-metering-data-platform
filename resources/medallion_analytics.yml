@@ -5,40 +5,58 @@
 # parallel) plus the ML pipeline: train_ev_pv (registers the supervised EV/PV
 # classifier to UC) -> score_ev_pv (batch inference -> gold_ev_pv_predictions).
 #
-# COMPUTE: these are BATCH tasks, so per the compute policy they run on
-# SERVERLESS jobs compute -- a notebook_task with NO new_cluster/job_cluster runs
-# serverless. (The continuous foreachBatch stream stays CLASSIC; see
-# streaming_silver.yml.) numpy/pandas are on the serverless image; train_ev_pv /
-# score_ev_pv install scikit-learn + mlflow via a %pip cell in their notebooks.
+# COMPUTE (Option C): these batch tasks run on CLASSIC task-scoped new_clusters,
+# NOT serverless. Serverless was evaluated but reverted: this is a single
+# multi-task job, and serverless job usage in this workspace exposes no per-task
+# identity (usage_metadata.notebook_path / run_name / task key are NULL for job
+# usage), so serverless could only attribute these 7 tasks at job granularity.
+# Classic task-scoped clusters each carry their own custom_tags, which is what
+# makes PER-USE_CASE cost attribution work (system.billing.usage.custom_tags) at
+# full fidelity. (cost_snapshot is single-use_case so it stays serverless;
+# stream_silver stays classic + fixed-size; see the other resources/*.yml.)
 #
-# COST ATTRIBUTION (see ../cost_attribution/README.md): serverless compute has NO
-# cluster, so it cannot carry the per-task cluster custom_tags the classic setup
-# used. The job-level `tags` below (project: smart-metering) DO propagate into
-# system.billing.usage.custom_tags for serverless jobs, preserving the project
-# isolation filter. Per-use_case attribution is recovered by the shared
-# attribution SQL (analytics/jobs/cost_attribution_sql.py): it maps each task's
-# usage to a use_case via, in order, custom_tags['use_case'] -> the per-task
-# notebook (usage_metadata.notebook_path) -> a coarse per-job fallback. KNOWN
-# LIMITATION: this is a single multi-task job and this workspace's
-# system.billing.usage exposes NO per-task identity for serverless job usage
-# (notebook_path / run_name / task key are all NULL for job usage), so the seven
-# tasks' serverless DBUs can only be attributed at JOB granularity -- they land
-# in the '_medallion_serverless_batch' bucket, not split per individual use_case,
-# until either notebook_path is populated for serverless job tasks or the job is
-# split per use_case. See the PR body / cost_attribution/README.md.
+# COST ATTRIBUTION (see ../cost_attribution/README.md): every task runs on its
+# OWN task-scoped new_cluster carrying custom_tags so system.billing.usage can be
+# sliced per use_case. The four Gold tasks deliberately do NOT share a job_cluster
+# -- a shared cluster pools DBUs across use-cases and makes per-use_case billing
+# impossible. Tag taxonomy on every cluster:
+#   project: smart-metering  (constant isolation filter)
+#   layer:   silver|gold|ml
+#   use_case:<canonical key, matches cost_model pricing.yaml>
+#   component:<task_key>
 resources:
   jobs:
     smart_metering_medallion_analytics:
       name: "[${bundle.target}] smart-metering medallion analytics (silver + gold)"
-      # Job-level tags: the only tags that reach serverless usage records. `project`
-      # is the constant isolation filter every cost-attribution query keys on.
+      # Coarse job-level fallback tag (cluster-level tags carry the detail).
       tags:
         project: smart-metering
       tasks:
         # Silver: parse/type/dedup bronze_meter_raw -> silver_interval + dim.
         - task_key: build_silver
-          # notebook_task on SERVERLESS (no new_cluster): the notebook reads its
-          # widgets, adds the bundle-synced files root to sys.path, and calls
+          new_cluster:
+            # UC access mode: dedicated single-user so this cluster has Unity Catalog
+            # enabled (UC tables + /Volumes) and full Python/mapInPandas/toPandas support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Sized for the 1M-meter (~12M-row bounded) batch: memory-optimized
+            # r5d (NVMe local disk for shuffle/spill) for build_silver's
+            # mapInPandas + window dedup, and the Gold/ML tasks that collect up to
+            # ~12M rows via toPandas to the driver. Batch CAN autoscale (unlike the
+            # fixed-size streaming upsert), so scale 2->8 workers with load. Same
+            # cluster shape on every task below (custom_tags differ per use_case).
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: silver
+              use_case: _silver_etl
+              component: build_silver
+          # notebook_task (was python_wheel_task): the notebook reads its widgets,
+          # adds the bundle-synced files root to sys.path, and calls
           # analytics.jobs.silver_interval.main() -- so the `analytics` package is
           # imported straight from the synced workspace files (no project wheel),
           # and any exception surfaces in the notebook cell (inspectable in the
@@ -54,6 +72,20 @@ resources:
         - task_key: gold_neutral_integrity
           depends_on:
             - task_key: build_silver
+          new_cluster:
+            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: neutral_integrity
+              component: gold_neutral_integrity
           notebook_task:
             notebook_path: ../notebooks/gold_neutral_integrity.py
             base_parameters:
@@ -65,6 +97,20 @@ resources:
         - task_key: gold_transformer_load
           depends_on:
             - task_key: build_silver
+          new_cluster:
+            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: transformer_aggregation
+              component: gold_transformer_load
           notebook_task:
             notebook_path: ../notebooks/gold_transformer_load.py
             base_parameters:
@@ -74,6 +120,20 @@ resources:
         - task_key: gold_ev_pv_detection
           depends_on:
             - task_key: build_silver
+          new_cluster:
+            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: ev_pv_detection
+              component: gold_ev_pv_detection
           notebook_task:
             notebook_path: ../notebooks/gold_ev_pv_detection.py
             base_parameters:
@@ -83,18 +143,54 @@ resources:
         - task_key: gold_grid_topology
           depends_on:
             - task_key: build_silver
+          new_cluster:
+            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: grid_topology_mapping
+              component: gold_grid_topology
           notebook_task:
             notebook_path: ../notebooks/gold_grid_topology.py
             base_parameters:
               silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # ML: train the supervised EV/PV classifier on Silver (device_type is
-        # free ground-truth) and register it to the UC Model Registry. scikit-learn
-        # + mlflow are installed via a %pip cell in notebooks/train_ev_pv.py
-        # (serverless honors %pip); numpy/pandas are already on serverless.
+        # free ground-truth) and register it to the UC Model Registry.
         - task_key: train_ev_pv
           depends_on:
             - task_key: build_silver
+          # On classic, the ML extras (scikit-learn for the model, mlflow for
+          # logging + UC Model Registry) are attached as PyPI cluster libraries --
+          # cleaner than a notebook %pip cell for classic compute; numpy/pandas
+          # ship with DBR 15.4. No project wheel: `analytics` is imported from the
+          # synced bundle files (sys.path bootstrap in the notebook).
+          libraries:
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          new_cluster:
+            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: ml
+              use_case: ev_pv_detection
+              component: train_ev_pv
           notebook_task:
             notebook_path: ../notebooks/train_ev_pv.py
             base_parameters:
@@ -102,13 +198,33 @@ resources:
 
         # ML: batch-score the latest registered model -> gold_ev_pv_predictions.
         # Runs after training so it always picks up a freshly registered version.
-        # scikit-learn + mlflow installed via %pip in notebooks/score_ev_pv.py.
         - task_key: score_ev_pv
           depends_on:
             # Both edges are explicit: train_ev_pv produces the registered model
             # this scores, and build_silver produces the silver_interval it reads
             # (a direct dependency, not just transitive through train_ev_pv).
             - task_key: train_ev_pv
+          # scikit-learn + mlflow as PyPI cluster libraries to load + run the
+          # registered model (same rationale as train_ev_pv).
+          libraries:
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          new_cluster:
+            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: ml
+              use_case: ev_pv_detection
+              component: score_ev_pv
           notebook_task:
             notebook_path: ../notebooks/score_ev_pv.py
             base_parameters:

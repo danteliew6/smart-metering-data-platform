@@ -22,48 +22,38 @@ from analytics.jobs.cost_snapshot import (
 
 def test_query_filters_project_and_date() -> None:
     sql = build_snapshot_query("2026-06-15")
-    # Isolation is now "our project tag OR our serverless identity" (so serverless
-    # usage with no propagated project tag is still caught via the notebook map).
-    assert "a.project = 'smart-metering' OR a.ours_use_case IS NOT NULL" in sql
-    assert "a.usage_date = DATE '2026-06-15'" in sql
+    assert "u.custom_tags['project'] = 'smart-metering'" in sql
+    assert "u.usage_date = DATE '2026-06-15'" in sql
 
 
 def test_query_prices_within_effective_window() -> None:
     sql = build_snapshot_query("2026-06-15")
     # cost = quantity * pricing.default, joined on sku + unit within window.
-    assert "a.usage_quantity * lp.pricing.default AS cost_usd" in sql
-    assert "a.usage_end_time >= lp.price_start_time" in sql
+    assert "u.usage_quantity * lp.pricing.default AS cost_usd" in sql
+    assert "u.usage_end_time >= lp.price_start_time" in sql
     assert "COALESCE(lp.price_end_time, TIMESTAMP '2999-01-01')" in sql
-    assert "ON a.sku_name = lp.sku_name" in sql
-    assert "AND a.usage_unit = lp.usage_unit" in sql
+    assert "ON u.sku_name = lp.sku_name" in sql
+    assert "AND u.usage_unit = lp.usage_unit" in sql
 
 
 def test_query_groups_and_extracts_tags() -> None:
     sql = build_snapshot_query("2026-06-15")
-    # use_case/layer: cluster/job tag wins, else our serverless identity (notebook
-    # / job_name). Both are extracted in the shared attributed CTE.
-    assert "u.custom_tags['use_case'] AS tag_use_case" in sql
-    assert "u.custom_tags['layer'] AS tag_layer" in sql
-    assert "COALESCE(a.tag_use_case, a.ours_use_case) AS use_case" in sql
-    assert "COALESCE(a.tag_layer, a.ours_layer) AS layer" in sql
+    # Attribution keys on custom_tags['use_case'] -- cluster tag on classic
+    # (medallion/streaming), job tag on the serverless cost_snapshot.
+    assert "u.custom_tags['use_case'] AS use_case" in sql
+    assert "u.custom_tags['layer'] AS layer" in sql
     assert "GROUP BY usage_date, use_case, layer, sku_name, usage_unit" in sql
     # snapshot_ts is stamped in Spark, NOT in the SQL.
     assert "snapshot_ts" not in sql
-
-
-def test_query_attributes_serverless_via_notebook_and_jobname() -> None:
-    # Serverless tasks carry no cluster custom_tags; use_case is recovered from the
-    # per-task notebook (usage_metadata.notebook_path) and the coarse per-job
-    # fallback (job_name) -- see analytics.jobs.cost_attribution_sql.
-    sql = build_snapshot_query("2026-06-15")
-    assert "usage_metadata.notebook_path LIKE '%/notebooks/gold_neutral_integrity'" in sql
-    assert "usage_metadata.job_name LIKE '%smart-metering medallion analytics%'" in sql
-    assert "_medallion_serverless_batch" in sql
+    # The serverless-only per-task identity fallbacks were dropped with Option C
+    # (medallion is classic again -> full per-use_case fidelity via cluster tags).
+    assert "notebook_path" not in sql
+    assert "_medallion_serverless_batch" not in sql
 
 
 def test_query_honors_custom_project() -> None:
     sql = build_snapshot_query("2026-06-15", project="other-proj")
-    assert "a.project = 'other-proj' OR a.ours_use_case IS NOT NULL" in sql
+    assert "u.custom_tags['project'] = 'other-proj'" in sql
 
 
 @pytest.mark.parametrize("bad", ["2026-06-15'; DROP", "x\\y", "a\nb"])

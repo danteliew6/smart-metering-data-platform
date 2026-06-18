@@ -17,14 +17,14 @@ from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
 def test_live_queries_load_and_share_priced_cte() -> None:
     for name in ("total", "by_use_case", "by_use_case_x_sku"):
         sql = query.load_query(name)
-        # Shared attributed -> priced CTEs (classic tag + serverless identity).
-        assert "WITH attributed AS (" in sql
-        assert "priced AS (" in sql
-        assert "a.project = 'smart-metering' OR a.ours_use_case IS NOT NULL" in sql
-        assert "a.usage_quantity * lp.pricing.default AS cost_usd" in sql
+        # Shared priced CTE keying on custom_tags (cluster tag on classic, job tag
+        # on the serverless cost_snapshot).
+        assert "WITH priced AS (" in sql
+        assert "u.custom_tags['project'] = 'smart-metering'" in sql
+        assert "u.usage_quantity * lp.pricing.default AS cost_usd" in sql
         assert "COALESCE(lp.price_end_time, TIMESTAMP '2999-01-01')" in sql
-        # serverless attribution: per-task notebook map + coarse job_name fallback.
-        assert "usage_metadata.notebook_path LIKE '%/notebooks/" in sql
+        # Serverless per-task identity fallbacks were dropped with Option C.
+        assert "notebook_path" not in sql
         assert ":start" in sql and ":end" in sql
 
 

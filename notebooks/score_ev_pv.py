@@ -16,22 +16,6 @@
 # MAGIC `dbutils.widgets.get`, reassembled into the module's CLI `argv`, and handed to its
 # MAGIC existing `main()` so the real logic stays in `analytics/` and any exception
 # MAGIC surfaces in this cell's output.
-# MAGIC
-# MAGIC This task runs on **serverless** compute. numpy/pandas are already on the
-# MAGIC serverless image; the extra deps (scikit-learn>=1.3 + mlflow>=2.11) are installed with a
-# MAGIC `%pip install` cell up top (serverless honors `%pip`), then
-# MAGIC `dbutils.library.restartPython()` — so the sys.path bootstrap below runs in
-# MAGIC the restarted interpreter and survives the restart.
-
-# COMMAND ----------
-
-# MAGIC %pip install scikit-learn>=1.3 mlflow>=2.11
-
-# COMMAND ----------
-
-# The %pip install above mutates the Python env; restart so the new packages
-# are importable. On serverless this must precede the sys.path bootstrap.
-dbutils.library.restartPython()
 
 # COMMAND ----------
 
