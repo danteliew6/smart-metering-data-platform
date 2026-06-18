@@ -47,8 +47,14 @@ resources:
               layer: silver
               use_case: streaming_silver
               component: stream_silver
-          spark_python_task:
-            python_file: ../analytics/jobs/silver_stream.py
+          # python_wheel_task (not spark_python_task): the loose entry file also
+          # lives inside the attached wheel as analytics.jobs.silver_stream, and
+          # the file-path validator cannot reconcile the synced loose .py against
+          # the site-packages copy (-> INVALID_RUN_CONFIGURATION). Invoking the
+          # console-script entry point installed from the wheel avoids that.
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-silver-stream
             parameters:
               - "--bronze-table"
               - "${var.catalog}.${var.schema}.bronze_meter_raw"

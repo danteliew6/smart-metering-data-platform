@@ -42,8 +42,13 @@ resources:
               layer: silver
               use_case: _silver_etl
               component: build_silver
-          spark_python_task:
-            python_file: ../analytics/jobs/silver_interval.py
+          # python_wheel_task (not spark_python_task): the loose entry file also
+          # lives inside the attached wheel, and the file-path validator cannot
+          # reconcile the synced loose .py against the site-packages copy
+          # (-> INVALID_RUN_CONFIGURATION). Invoke the console-script entry point.
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-silver-interval
             parameters:
               - "--bronze-table"
               - "${var.catalog}.${var.schema}.bronze_meter_raw"
@@ -67,8 +72,9 @@ resources:
               layer: gold
               use_case: neutral_integrity
               component: gold_neutral_integrity
-          spark_python_task:
-            python_file: ../analytics/jobs/gold_neutral_integrity.py
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-gold-neutral-integrity
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -94,8 +100,9 @@ resources:
               layer: gold
               use_case: transformer_aggregation
               component: gold_transformer_load
-          spark_python_task:
-            python_file: ../analytics/jobs/gold_transformer_load.py
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-gold-transformer-load
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -119,8 +126,9 @@ resources:
               layer: gold
               use_case: ev_pv_detection
               component: gold_ev_pv_detection
-          spark_python_task:
-            python_file: ../analytics/jobs/gold_ev_pv_detection.py
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-gold-ev-pv-detection
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -144,8 +152,9 @@ resources:
               layer: gold
               use_case: grid_topology_mapping
               component: gold_grid_topology
-          spark_python_task:
-            python_file: ../analytics/jobs/gold_grid_topology.py
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-gold-grid-topology
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -179,8 +188,9 @@ resources:
               layer: ml
               use_case: ev_pv_detection
               component: train_ev_pv
-          spark_python_task:
-            python_file: ../analytics/ml/train_ev_pv.py
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-train-ev-pv
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -212,8 +222,9 @@ resources:
               layer: ml
               use_case: ev_pv_detection
               component: score_ev_pv
-          spark_python_task:
-            python_file: ../analytics/jobs/gold_ev_pv_predictions.py
+          python_wheel_task:
+            package_name: smart_metering_data_platform
+            entry_point: smart-metering-score-ev-pv
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"

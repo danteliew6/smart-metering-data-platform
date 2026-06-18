@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -552,6 +553,12 @@ def run_stream(
                     )
                     + "\n"
                 )
+            # Durably flush before the rename makes the file visible under its
+            # final name: the Spark file-source stream must never observe a file
+            # whose bytes aren't fully on disk (-> [FAILED_READ_FILE.NO_HINT]).
+            # fsync the fd while it is still open (inside the with-block).
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.rename(final)
         step += 1
         if max_intervals is None or step < max_intervals:
