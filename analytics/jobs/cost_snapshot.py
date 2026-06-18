@@ -27,10 +27,21 @@ imports pyspark lazily.
 from __future__ import annotations
 
 import argparse
+from typing import TYPE_CHECKING
 
-import pandas as pd
+if TYPE_CHECKING:  # import only for type-checkers, never at module runtime
+    import pandas as pd
 
-from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
+# Entry-file import-safety: this is a spark_python_task ENTRY file. The job's
+# pre-execution validation imports this module before the project wheel
+# (analytics.*) is on the path, so any module-top `import pandas` / `from
+# analytics...` import fails validation (INVALID_RUN_CONFIGURATION). All pandas /
+# analytics / pyspark imports are therefore done lazily inside the functions
+# that use them (mirroring src/ingest_bronze.py); the table FQN is inlined here
+# (mirroring analytics.jobs._common, the source of truth).
+_GOLD_COST_ATTRIBUTION_DAILY = (
+    "dante_classic_stable_catalog.smart_metering.gold_cost_attribution_daily"
+)
 
 # Constant isolation filter -- the tag every smart-metering cluster carries.
 PROJECT_TAG = "smart-metering"
@@ -115,6 +126,8 @@ def shape_snapshot_rows(priced: pd.DataFrame) -> pd.DataFrame:
     (cluster clock), so it is NOT added here -- the returned frame carries the
     seven non-timestamp columns in contract order.
     """
+    import pandas as pd
+
     cols_no_ts = [c for c in COST_ATTRIBUTION_COLUMNS if c != "snapshot_ts"]
     if priced.empty:
         return pd.DataFrame(columns=cols_no_ts)
@@ -167,7 +180,7 @@ def run(
     target_date: str | None = None,
     *,
     project: str = PROJECT_TAG,
-    target_table: str = GOLD_COST_ATTRIBUTION_DAILY,
+    target_table: str = _GOLD_COST_ATTRIBUTION_DAILY,
 ) -> None:
     """Price the target day's tagged usage and UPSERT it idempotently.
 
@@ -201,7 +214,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Date (YYYY-MM-DD) to snapshot; defaults to yesterday on the cluster.",
     )
     parser.add_argument("--project", default=PROJECT_TAG)
-    parser.add_argument("--target-table", default=GOLD_COST_ATTRIBUTION_DAILY)
+    parser.add_argument("--target-table", default=_GOLD_COST_ATTRIBUTION_DAILY)
     return parser
 
 

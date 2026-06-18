@@ -13,24 +13,22 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
-import pandas as pd
+if TYPE_CHECKING:  # import only for type-checkers, never at module runtime
+    import pandas as pd
 
-from analytics.core.silver import (
-    SILVER_INTERVAL_COLUMNS,
-    SilverParseError,
-    build_meter_dim,
-    dedup_intervals,
-    parse_payload,
-    parse_payloads,
-)
-from analytics.jobs._common import (
-    BRONZE_METER_RAW,
-    SILVER_INTERVAL,
-    SILVER_METER_DIM,
-    get_or_create_spark,
-    overwrite_table,
-)
+# Entry-file import-safety: this module is a spark_python_task ENTRY file, so it
+# must import ONLY stdlib at module load. The task's pre-execution validation
+# imports this module before the project wheel (analytics.*) is on the path, so
+# any module-top `import pandas` / `from analytics...` fails validation
+# (INVALID_RUN_CONFIGURATION). All pandas / analytics / pyspark imports are
+# therefore done lazily inside the functions that use them, mirroring
+# src/ingest_bronze.py. Table FQNs are inlined here (the values mirror
+# analytics.jobs._common, which stays the source of truth).
+_BRONZE_METER_RAW = "dante_classic_stable_catalog.smart_metering.bronze_meter_raw"
+_SILVER_INTERVAL = "dante_classic_stable_catalog.smart_metering.silver_interval"
+_SILVER_METER_DIM = "dante_classic_stable_catalog.smart_metering.silver_meter_dim"
 
 # Internal columns carried out of the parse only to make the dedup ingest-order
 # deterministic; dropped before the Silver table is written.
@@ -87,9 +85,6 @@ def _silver_spark_schema():  # type: ignore[no-untyped-def]
     )
 
 
-_PARSE_OUTPUT_COLUMNS = (*SILVER_INTERVAL_COLUMNS, _INGEST_TS_COL, _INGEST_UUID_COL)
-
-
 def _parse_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
     """mapInPandas function: parse a partition of raw payloads via the core.
 
@@ -99,6 +94,15 @@ def _parse_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]
     latest-arriving re-emission -- matching the core's ``keep="last"`` rather
     than an arbitrary survivor (bad lines are skipped without misaligning it).
     """
+    import pandas as pd
+
+    from analytics.core.silver import (
+        SILVER_INTERVAL_COLUMNS,
+        SilverParseError,
+        parse_payload,
+    )
+
+    parse_output_columns = (*SILVER_INTERVAL_COLUMNS, _INGEST_TS_COL, _INGEST_UUID_COL)
     for pdf in iterator:
         rows: list[dict[str, object]] = []
         for raw, ingest_ts, ingest_uuid in zip(
@@ -117,10 +121,10 @@ def _parse_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]
         if rows:
             out = pd.DataFrame(rows)
         else:
-            out = pd.DataFrame(columns=list(_PARSE_OUTPUT_COLUMNS))
+            out = pd.DataFrame(columns=list(parse_output_columns))
         # event_ts is carried as an ISO string here; the Silver table casts it
         # to TIMESTAMP in build_silver (Spark parses the ISO-8601 Z form).
-        yield out[list(_PARSE_OUTPUT_COLUMNS)]
+        yield out[list(parse_output_columns)]
 
 
 def build_silver(spark, bronze_table: str):  # type: ignore[no-untyped-def]
@@ -157,6 +161,8 @@ def build_silver_pandas(raw_payloads: list[str]) -> pd.DataFrame:
 
     Mirrors :func:`build_silver` without Spark -- parse + dedup via the core.
     """
+    from analytics.core.silver import dedup_intervals, parse_payloads
+
     return dedup_intervals(parse_payloads(raw_payloads, skip_bad=True))
 
 
@@ -187,21 +193,24 @@ def dedup_by_ingest_order(
     return deduped
 
 
-def run(bronze_table: str = BRONZE_METER_RAW) -> None:
+def run(bronze_table: str = _BRONZE_METER_RAW) -> None:
     """Build and write silver_interval and silver_meter_dim."""
+    from analytics.core.silver import build_meter_dim
+    from analytics.jobs._common import get_or_create_spark, overwrite_table
+
     spark = get_or_create_spark("silver_interval_build")
     silver = build_silver(spark, bronze_table)
-    overwrite_table(silver, SILVER_INTERVAL)
+    overwrite_table(silver, _SILVER_INTERVAL)
 
     # Meter dimension derived from the (small) distinct topology of the stream.
-    dim_pdf = build_meter_dim(spark.table(SILVER_INTERVAL).toPandas())
+    dim_pdf = build_meter_dim(spark.table(_SILVER_INTERVAL).toPandas())
     dim_sdf = spark.createDataFrame(dim_pdf)
-    overwrite_table(dim_sdf, SILVER_METER_DIM)
+    overwrite_table(dim_sdf, _SILVER_METER_DIM)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bronze-table", default=BRONZE_METER_RAW)
+    parser.add_argument("--bronze-table", default=_BRONZE_METER_RAW)
     return parser
 
 
