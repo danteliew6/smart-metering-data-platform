@@ -50,11 +50,17 @@ resources:
           # python_wheel_task (not spark_python_task): the loose entry file also
           # lives inside the attached wheel as analytics.jobs.silver_stream, and
           # the file-path validator cannot reconcile the synced loose .py against
-          # the site-packages copy (-> INVALID_RUN_CONFIGURATION). Invoking the
-          # console-script entry point installed from the wheel avoids that.
+          # the site-packages copy (-> INVALID_RUN_CONFIGURATION).
+          #
+          # package_name MUST be an importable module in the wheel -- the task
+          # imports it as a precondition, then runs $package_name.$entry_point.
+          # The distribution name (smart_metering_data_platform) is NOT importable
+          # (top_level.txt = analytics, generator, ingest_bronze, schema), so it
+          # dies with 'unexpected error ... importing the Python wheel'. Point
+          # package_name at the entry module's import path + entry_point at main().
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-silver-stream
+            package_name: analytics.jobs.silver_stream
+            entry_point: main
             parameters:
               - "--bronze-table"
               - "${var.catalog}.${var.schema}.bronze_meter_raw"

@@ -45,10 +45,18 @@ resources:
           # python_wheel_task (not spark_python_task): the loose entry file also
           # lives inside the attached wheel, and the file-path validator cannot
           # reconcile the synced loose .py against the site-packages copy
-          # (-> INVALID_RUN_CONFIGURATION). Invoke the console-script entry point.
+          # (-> INVALID_RUN_CONFIGURATION).
+          #
+          # package_name MUST be an importable module in the wheel -- the task
+          # imports it as a precondition, then runs $package_name.$entry_point.
+          # The distribution name (smart_metering_data_platform) is NOT importable
+          # (top_level.txt = analytics, generator, ingest_bronze, schema), so it
+          # dies with 'unexpected error ... importing the Python wheel'. Every
+          # task below points package_name at its entry module's import path and
+          # entry_point at that module's main().
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-silver-interval
+            package_name: analytics.jobs.silver_interval
+            entry_point: main
             parameters:
               - "--bronze-table"
               - "${var.catalog}.${var.schema}.bronze_meter_raw"
@@ -73,8 +81,8 @@ resources:
               use_case: neutral_integrity
               component: gold_neutral_integrity
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-gold-neutral-integrity
+            package_name: analytics.jobs.gold_neutral_integrity
+            entry_point: main
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -101,8 +109,8 @@ resources:
               use_case: transformer_aggregation
               component: gold_transformer_load
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-gold-transformer-load
+            package_name: analytics.jobs.gold_transformer_load
+            entry_point: main
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -127,8 +135,8 @@ resources:
               use_case: ev_pv_detection
               component: gold_ev_pv_detection
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-gold-ev-pv-detection
+            package_name: analytics.jobs.gold_ev_pv_detection
+            entry_point: main
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -153,8 +161,8 @@ resources:
               use_case: grid_topology_mapping
               component: gold_grid_topology
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-gold-grid-topology
+            package_name: analytics.jobs.gold_grid_topology
+            entry_point: main
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -189,8 +197,8 @@ resources:
               use_case: ev_pv_detection
               component: train_ev_pv
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-train-ev-pv
+            package_name: analytics.ml.train_ev_pv
+            entry_point: main
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
@@ -223,8 +231,8 @@ resources:
               use_case: ev_pv_detection
               component: score_ev_pv
           python_wheel_task:
-            package_name: smart_metering_data_platform
-            entry_point: smart-metering-score-ev-pv
+            package_name: analytics.jobs.gold_ev_pv_predictions
+            entry_point: main
             parameters:
               - "--silver-table"
               - "${var.catalog}.${var.schema}.silver_interval"
