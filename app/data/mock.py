@@ -355,7 +355,13 @@ class MockBackend(DataBackend):
             transformers=int(dim["transformer_id"].nunique()),
             latest_ts=latest,
             total_active_power_kw=float(latest_df["active_power_w"].sum() / 1000.0 * scale),
-            total_export_kw=float(latest_df["energy_export_wh"].sum() * 4 / 1000.0 * scale),
+            total_export_kw=float(
+                # Cadence-aware Wh->kW: 3600/interval_seconds per row (4 at the
+                # mock's 15-min cadence, matching the prior hardcoded x4).
+                (latest_df["energy_export_wh"] * 3600.0 / latest_df["interval_seconds"]).sum()
+                / 1000.0
+                * scale
+            ),
             avg_voltage_v=float(latest_df["voltage_v_avg"].mean()),
             avg_frequency_hz=float(latest_df["frequency_hz"].mean()),
             suspect_meters=int(round(overview.count_true(neutral, "is_suspect") * scale)),

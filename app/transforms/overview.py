@@ -40,20 +40,24 @@ def fleet_load_curve(
 
     max_ts = intervals["event_ts"].max()
     cutoff = max_ts - pd.Timedelta(hours=hours)
-    window = intervals[intervals["event_ts"] > cutoff]
+    window = intervals[intervals["event_ts"] > cutoff].copy()
+
+    # Convert each row's interval energy (Wh) to average power (W) BEFORE summing,
+    # using the per-row cadence factor 3600/interval_seconds (4 at 15-min, 12 at
+    # 5-min). Doing it per row keeps the curve correct even across mixed cadences.
+    window["_export_w"] = window["energy_export_wh"] * 3600.0 / window["interval_seconds"]
 
     grp = window.groupby("event_ts")
     out = grp.agg(
         active_power_w=("active_power_w", "sum"),
         apparent_power_va=("apparent_power_va", "sum"),
-        export_wh=("energy_export_wh", "sum"),
+        export_w=("_export_w", "sum"),
         meter_count=("meter_id", "nunique"),
     ).reset_index()
 
     out["active_power_kw"] = out["active_power_w"] / 1000.0 * scale
     out["apparent_power_kva"] = out["apparent_power_va"] / 1000.0 * scale
-    # energy_export_wh per 15-min interval → kW: ×4 (4 intervals/hour) /1000.
-    out["export_kw"] = out["export_wh"] * 4 / 1000.0 * scale
+    out["export_kw"] = out["export_w"] / 1000.0 * scale
     out["meter_count"] = (out["meter_count"] * scale).round().astype("int64")
 
     return (

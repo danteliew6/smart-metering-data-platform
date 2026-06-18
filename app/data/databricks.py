@@ -89,7 +89,10 @@ class DatabricksBackend(DataBackend):
                 count(DISTINCT s.transformer_id) AS transformers,
                 max(s.event_ts) AS latest_ts,
                 sum(s.active_power_w) / 1000.0 AS active_kw,
-                sum(s.energy_export_wh) * 4 / 1000.0 AS export_kw,
+                -- Energy (Wh) over one interval -> average power (kW). The factor
+                -- is 3600/interval_seconds (4 at 15-min, 12 at 5-min), applied
+                -- PER ROW so mixed-cadence windows convert correctly.
+                sum(s.energy_export_wh * 3600.0 / s.interval_seconds) / 1000.0 AS export_kw,
                 avg(s.voltage_v_avg) AS avg_voltage,
                 avg(s.frequency_hz) AS avg_freq
             FROM {prefix}.silver_interval s, latest
@@ -146,7 +149,8 @@ class DatabricksBackend(DataBackend):
                 event_ts,
                 sum(active_power_w) / 1000.0 AS active_power_kw,
                 sum(apparent_power_va) / 1000.0 AS apparent_power_kva,
-                sum(energy_export_wh) * 4 / 1000.0 AS export_kw,
+                -- Cadence-aware Wh->kW: 3600/interval_seconds per row (see fleet_summary).
+                sum(energy_export_wh * 3600.0 / interval_seconds) / 1000.0 AS export_kw,
                 count(DISTINCT meter_id) AS meter_count
             FROM {prefix}.silver_interval, latest
             WHERE event_ts > latest.max_ts - INTERVAL {int(hours)} HOURS
