@@ -19,17 +19,22 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from typing import TYPE_CHECKING
 
-import pandas as pd
+if TYPE_CHECKING:  # import only for type-checkers, never at module runtime
+    import pandas as pd
 
-from analytics.jobs._common import (
-    GOLD_EV_PV_PREDICTIONS,
-    SILVER_INTERVAL,
-    get_or_create_spark,
-    overwrite_table,
-)
-from analytics.ml.features import NEEDED_COLUMNS, build_features, feature_matrix
-from analytics.ml.train_ev_pv import REGISTERED_MODEL_NAME
+# Entry-file import-safety: this is a spark_python_task ENTRY file. The job's
+# pre-execution validation imports this module before the project wheel
+# (analytics.*) is on the path, so any module-top `import pandas` / `from
+# analytics...` import fails validation (INVALID_RUN_CONFIGURATION). All pandas /
+# analytics / mlflow / pyspark imports are therefore done lazily inside the
+# functions that use them (mirroring src/ingest_bronze.py); table + model FQNs
+# are inlined here (mirroring analytics.jobs._common and
+# analytics.ml.train_ev_pv.REGISTERED_MODEL_NAME, the sources of truth).
+_SILVER_INTERVAL = "dante_classic_stable_catalog.smart_metering.silver_interval"
+_GOLD_EV_PV_PREDICTIONS = "dante_classic_stable_catalog.smart_metering.gold_ev_pv_predictions"
+_REGISTERED_MODEL_NAME = "dante_classic_stable_catalog.smart_metering.ev_pv_classifier"
 
 # App-facing output schema -- order matters (mirrored by the Dash app).
 PREDICTIONS_COLUMNS: tuple[str, ...] = (
@@ -57,6 +62,8 @@ def build_predictions(
     (the model output, row-aligned with ``features``). Returns a frame with
     exactly :data:`PREDICTIONS_COLUMNS` in order. Pure pandas (no Spark/MLflow).
     """
+    import pandas as pd
+
     if features.empty:
         return pd.DataFrame(columns=list(PREDICTIONS_COLUMNS))
     out = pd.DataFrame(
@@ -115,12 +122,16 @@ def _load_latest_model(model_name: str):  # type: ignore[no-untyped-def]
 
 
 def run(
-    silver_table: str = SILVER_INTERVAL,
+    silver_table: str = _SILVER_INTERVAL,
     *,
-    model_name: str = REGISTERED_MODEL_NAME,
+    model_name: str = _REGISTERED_MODEL_NAME,
 ) -> None:
     """Load the UC model, score Silver, and overwrite gold_ev_pv_predictions."""
+    import pandas as pd
     from pyspark.sql.functions import current_timestamp
+
+    from analytics.jobs._common import get_or_create_spark, overwrite_table
+    from analytics.ml.features import NEEDED_COLUMNS, build_features, feature_matrix
 
     spark = get_or_create_spark("gold_ev_pv_predictions")
     model, model_version = _load_latest_model(model_name)
@@ -129,7 +140,7 @@ def run(
     features = build_features(pdf)
     if features.empty:
         empty = spark.createDataFrame([], schema=_predictions_spark_schema())
-        overwrite_table(empty, GOLD_EV_PV_PREDICTIONS)
+        overwrite_table(empty, _GOLD_EV_PV_PREDICTIONS)
         return
 
     preds = model.predict(feature_matrix(features))
@@ -147,13 +158,13 @@ def run(
     sdf = spark.createDataFrame(payload)
     sdf = sdf.withColumn("scored_ts", current_timestamp())
     sdf = sdf.select(*PREDICTIONS_COLUMNS)
-    overwrite_table(sdf, GOLD_EV_PV_PREDICTIONS)
+    overwrite_table(sdf, _GOLD_EV_PV_PREDICTIONS)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--silver-table", default=SILVER_INTERVAL)
-    parser.add_argument("--model-name", default=REGISTERED_MODEL_NAME)
+    parser.add_argument("--silver-table", default=_SILVER_INTERVAL)
+    parser.add_argument("--model-name", default=_REGISTERED_MODEL_NAME)
     return parser
 
 

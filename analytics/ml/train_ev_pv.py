@@ -25,22 +25,24 @@ import argparse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
-import pandas as pd
-
-from analytics.jobs._common import CATALOG, SCHEMA, SILVER_INTERVAL
-from analytics.ml.features import (
-    FEATURE_COLUMNS,
-    NEEDED_COLUMNS,
-    build_features,
-    feature_matrix,
-)
-
-if TYPE_CHECKING:  # import only for type-checkers, never at runtime
+if TYPE_CHECKING:  # import only for type-checkers, never at module runtime
+    import numpy as np
+    import pandas as pd
     from sklearn.ensemble import RandomForestClassifier
 
-# UC three-level name for the registered model (CONTRACT catalog/schema).
-REGISTERED_MODEL_NAME = f"{CATALOG}.{SCHEMA}.ev_pv_classifier"
+# Entry-file import-safety: this is a spark_python_task ENTRY file. The job's
+# pre-execution validation imports this module before the project wheel
+# (analytics.*) is on the path, so any module-top `import pandas`/`import numpy`
+# / `from analytics...` import fails validation (INVALID_RUN_CONFIGURATION). All
+# numpy / pandas / analytics / sklearn / mlflow / pyspark imports are therefore
+# done lazily inside the functions that use them (mirroring src/ingest_bronze.py);
+# table/model FQNs are inlined here (mirroring analytics.jobs._common, the
+# source of truth).
+_SILVER_INTERVAL = "dante_classic_stable_catalog.smart_metering.silver_interval"
+
+# UC three-level name for the registered model (CONTRACT catalog/schema -- the
+# literal equals f"{CATALOG}.{SCHEMA}.ev_pv_classifier"; pinned by test_ml_train).
+REGISTERED_MODEL_NAME = "dante_classic_stable_catalog.smart_metering.ev_pv_classifier"
 
 # Output columns produced by the model at inference time.
 PREDICTION_COLUMNS: tuple[str, ...] = ("pred_is_ev", "pred_is_pv", "ev_proba", "pv_proba")
@@ -59,6 +61,8 @@ RANDOM_STATE = 42
 
 def labels_from_device_type(device_type: pd.Series) -> pd.DataFrame:
     """Derive the two binary targets from the declared ``device_type``."""
+    import pandas as pd
+
     dt = device_type.astype(str)
     return pd.DataFrame(
         {
@@ -75,6 +79,8 @@ def _proba_true(clf: RandomForestClassifier, x: pd.DataFrame) -> np.ndarray:
     only one column in ``predict_proba``; map back through ``classes_`` so we
     always return the probability of the positive (``True``) class.
     """
+    import numpy as np
+
     proba = clf.predict_proba(x)
     classes = list(clf.classes_)
     if True in classes:
@@ -89,7 +95,15 @@ class EvPvClassifier:
 
     ev_clf: RandomForestClassifier
     pv_clf: RandomForestClassifier
-    feature_columns: tuple[str, ...] = FEATURE_COLUMNS
+    # Defaults to analytics.ml.features.FEATURE_COLUMNS, resolved lazily in
+    # __post_init__ so this entry module needs no module-top analytics import.
+    feature_columns: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.feature_columns:
+            from analytics.ml.features import FEATURE_COLUMNS
+
+            self.feature_columns = FEATURE_COLUMNS
 
     def predict_frame(self, features: pd.DataFrame) -> pd.DataFrame:
         """Predict labels + probabilities for a feature frame.
@@ -97,6 +111,8 @@ class EvPvClassifier:
         Accepts either a full feature frame (with id columns) or just the model
         inputs; only :data:`FEATURE_COLUMNS` are used, in order.
         """
+        import pandas as pd
+
         x = features[list(self.feature_columns)]
         ev_p = _proba_true(self.ev_clf, x)
         pv_p = _proba_true(self.pv_clf, x)
@@ -124,8 +140,11 @@ def train_model(
     recall per target -- a smoke-level signal for the demo, not a held-out
     evaluation. Pure sklearn: no Spark/MLflow.
     """
+    import numpy as np
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.metrics import accuracy_score, precision_score, recall_score
+
+    from analytics.ml.features import feature_matrix
 
     x = feature_matrix(features)
     labels = labels_from_device_type(features["device_type"])
@@ -176,7 +195,7 @@ def _make_pyfunc_model(classifier: EvPvClassifier):  # type: ignore[no-untyped-d
 
 
 def run(
-    silver_table: str = SILVER_INTERVAL,
+    silver_table: str = _SILVER_INTERVAL,
     *,
     registered_model_name: str = REGISTERED_MODEL_NAME,
 ) -> str:
@@ -189,6 +208,12 @@ def run(
     from mlflow.models.signature import infer_signature
 
     from analytics.jobs._common import get_or_create_spark
+    from analytics.ml.features import (
+        FEATURE_COLUMNS,
+        NEEDED_COLUMNS,
+        build_features,
+        feature_matrix,
+    )
 
     spark = get_or_create_spark("train_ev_pv")
     pdf = spark.table(silver_table).select(*NEEDED_COLUMNS).toPandas()
@@ -234,7 +259,7 @@ def run(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--silver-table", default=SILVER_INTERVAL)
+    parser.add_argument("--silver-table", default=_SILVER_INTERVAL)
     parser.add_argument("--registered-model-name", default=REGISTERED_MODEL_NAME)
     return parser
 

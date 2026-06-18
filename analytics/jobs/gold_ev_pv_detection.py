@@ -9,27 +9,32 @@ from __future__ import annotations
 
 import argparse
 
-from analytics.core.ev_pv import detect_ev_pv
-from analytics.jobs._common import (
-    GOLD_EV_PV_DETECTION,
-    SILVER_INTERVAL,
-    get_or_create_spark,
-    overwrite_table,
-)
+# Entry-file import-safety: this is a spark_python_task ENTRY file. The job's
+# pre-execution validation imports this module before the project wheel
+# (analytics.*) is on the path, so any module-top `from analytics...` import
+# fails validation (INVALID_RUN_CONFIGURATION). All analytics / pyspark imports
+# are therefore done lazily inside the functions that use them (mirroring
+# src/ingest_bronze.py); table FQNs are inlined here (mirroring
+# analytics.jobs._common, the source of truth).
+_SILVER_INTERVAL = "dante_classic_stable_catalog.smart_metering.silver_interval"
+_GOLD_EV_PV_DETECTION = "dante_classic_stable_catalog.smart_metering.gold_ev_pv_detection"
 
 _NEEDED_COLUMNS = ("meter_id", "device_type", "active_power_w", "energy_export_wh")
 
 
-def run(silver_table: str = SILVER_INTERVAL) -> None:
+def run(silver_table: str = _SILVER_INTERVAL) -> None:
+    from analytics.core.ev_pv import detect_ev_pv
+    from analytics.jobs._common import get_or_create_spark, overwrite_table
+
     spark = get_or_create_spark("gold_ev_pv_detection")
     pdf = spark.table(silver_table).select(*_NEEDED_COLUMNS).toPandas()
     gold = detect_ev_pv(pdf)
-    overwrite_table(spark.createDataFrame(gold), GOLD_EV_PV_DETECTION)
+    overwrite_table(spark.createDataFrame(gold), _GOLD_EV_PV_DETECTION)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--silver-table", default=SILVER_INTERVAL)
+    parser.add_argument("--silver-table", default=_SILVER_INTERVAL)
     return parser
 
 

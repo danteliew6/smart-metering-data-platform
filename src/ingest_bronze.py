@@ -86,13 +86,19 @@ def build_bronze_stream(spark: SparkSession, config: IngestConfig):  # type: ign
 
 
 def ensure_target(spark: SparkSession, config: IngestConfig) -> None:  # type: ignore[name-defined] # noqa: F821
-    """Create the catalog/schema/table if they do not already exist.
+    """Create the target table if it does not already exist.
 
-    The table DDL pins the exact Bronze column contract.
+    The table DDL pins the exact Bronze column contract. The catalog and schema
+    are pre-provisioned by the admin/bundle and already exist, so we do NOT
+    issue CREATE CATALOG / CREATE SCHEMA here: this is a Default-Storage Unity
+    Catalog account whose metastore has no storage root, and
+    ``CREATE CATALOG IF NOT EXISTS`` is a metastore-level op that resolves the
+    metastore default-storage root *before* the IF-NOT-EXISTS short-circuit,
+    raising ``[INVALID_STATE] Metastore storage root URL does not exist``. The
+    managed CREATE TABLE below resolves storage against the catalog's own
+    storage_root (proven healthy -- managed volumes in this schema work), so it
+    is the only DDL we keep.
     """
-    catalog, schema, _ = config.target_table.split(".")
-    spark.sql(f"CREATE CATALOG IF NOT EXISTS {catalog}")
-    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS {config.target_table} (
             raw_payload STRING,

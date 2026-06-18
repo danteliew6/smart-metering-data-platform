@@ -13,32 +13,41 @@ from __future__ import annotations
 
 import argparse
 
-from analytics.core.neutral_integrity import (
-    DEFAULT_FAULT_THRESHOLD,
-    detect_neutral_integrity,
-)
-from analytics.jobs._common import (
-    GOLD_NEUTRAL_INTEGRITY,
-    SILVER_INTERVAL,
-    get_or_create_spark,
-    overwrite_table,
-)
+# Entry-file import-safety: this is a spark_python_task ENTRY file. The job's
+# pre-execution validation imports this module before the project wheel
+# (analytics.*) is on the path, so any module-top `from analytics...` import
+# fails validation (INVALID_RUN_CONFIGURATION). All analytics / pyspark imports
+# are therefore done lazily inside the functions that use them (mirroring
+# src/ingest_bronze.py); table FQNs are inlined here (mirroring
+# analytics.jobs._common, the source of truth).
+_SILVER_INTERVAL = "dante_classic_stable_catalog.smart_metering.silver_interval"
+_GOLD_NEUTRAL_INTEGRITY = "dante_classic_stable_catalog.smart_metering.gold_neutral_integrity"
 
 
 def run(
-    silver_table: str = SILVER_INTERVAL,
+    silver_table: str = _SILVER_INTERVAL,
     *,
-    threshold: float = DEFAULT_FAULT_THRESHOLD,
+    threshold: float | None = None,
 ) -> None:
+    from analytics.core.neutral_integrity import (
+        DEFAULT_FAULT_THRESHOLD,
+        detect_neutral_integrity,
+    )
+    from analytics.jobs._common import get_or_create_spark, overwrite_table
+
+    if threshold is None:
+        threshold = DEFAULT_FAULT_THRESHOLD
     spark = get_or_create_spark("gold_neutral_integrity")
     pdf = spark.table(silver_table).select("meter_id", "voltage_v_avg", "current_a_avg").toPandas()
     gold = detect_neutral_integrity(pdf, threshold=threshold)
-    overwrite_table(spark.createDataFrame(gold), GOLD_NEUTRAL_INTEGRITY)
+    overwrite_table(spark.createDataFrame(gold), _GOLD_NEUTRAL_INTEGRITY)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    from analytics.core.neutral_integrity import DEFAULT_FAULT_THRESHOLD
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--silver-table", default=SILVER_INTERVAL)
+    parser.add_argument("--silver-table", default=_SILVER_INTERVAL)
     parser.add_argument("--threshold", type=float, default=DEFAULT_FAULT_THRESHOLD)
     return parser
 

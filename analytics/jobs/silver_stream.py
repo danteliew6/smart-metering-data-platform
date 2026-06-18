@@ -38,15 +38,22 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import pandas as pd
+if TYPE_CHECKING:  # import only for type-checkers, never at module runtime
+    import pandas as pd
 
-from analytics.jobs._common import (
-    BRONZE_METER_RAW,
-    SILVER_INTERVAL,
-    get_or_create_spark,
-)
-from analytics.jobs.silver_interval import build_silver
+# Entry-file import-safety: this module is a spark_python_task ENTRY file, so it
+# must import ONLY stdlib at module load. The task's pre-execution validation
+# imports this module before the project wheel (analytics.*) is on the path, so
+# any module-top `import pandas` / `from analytics...` fails validation
+# (INVALID_RUN_CONFIGURATION). All pandas / analytics / pyspark / delta imports
+# are therefore done lazily inside the functions that use them, mirroring
+# src/ingest_bronze.py. Table FQNs are inlined here (the values mirror
+# analytics.jobs._common, which stays the source of truth) so the dataclass
+# defaults below need no analytics import at class-definition time.
+_BRONZE_METER_RAW = "dante_classic_stable_catalog.smart_metering.bronze_meter_raw"
+_SILVER_INTERVAL = "dante_classic_stable_catalog.smart_metering.silver_interval"
 
 # Natural key of a silver_interval row (CONTRACT.md §4 Silver): one row per
 # (meter, interval timestamp). This is the MERGE key the upsert keeps-last on.
@@ -65,8 +72,8 @@ _MICROBATCH_VIEW = "_silver_stream_microbatch"
 
 @dataclass(frozen=True)
 class StreamingSilverConfig:
-    bronze_table: str = BRONZE_METER_RAW
-    silver_table: str = SILVER_INTERVAL
+    bronze_table: str = _BRONZE_METER_RAW
+    silver_table: str = _SILVER_INTERVAL
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH
     # "30 seconds" for a continuous micro-batch cadence, or "availableNow" /
     # "once" to drain whatever Bronze rows are present and stop (handy for a
@@ -89,6 +96,8 @@ def upsert_keep_last(existing: pd.DataFrame, incoming: pd.DataFrame) -> pd.DataF
     as ``analytics.jobs.silver_interval.dedup_by_ingest_order`` does for the
     within-batch window.
     """
+    import pandas as pd
+
     keys = list(MERGE_KEYS)
     if existing.empty:
         return incoming.reset_index(drop=True)
@@ -123,6 +132,8 @@ def foreach_batch_upsert(batch_df, batch_id: int, target_table: str) -> None:  #
     """
     from delta.tables import DeltaTable
 
+    from analytics.jobs.silver_interval import build_silver
+
     spark = batch_df.sparkSession
     batch_df.createOrReplaceTempView(_MICROBATCH_VIEW)
     try:
@@ -150,6 +161,8 @@ def foreach_batch_upsert(batch_df, batch_id: int, target_table: str) -> None:  #
 
 def run(config: StreamingSilverConfig) -> None:
     """Start the continuous Bronze->Silver upsert stream and block forever."""
+    from analytics.jobs._common import get_or_create_spark
+
     spark = get_or_create_spark("silver_interval_stream")
 
     stream = spark.readStream.table(config.bronze_table)
@@ -174,8 +187,8 @@ def run(config: StreamingSilverConfig) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bronze-table", default=BRONZE_METER_RAW)
-    parser.add_argument("--silver-table", default=SILVER_INTERVAL)
+    parser.add_argument("--bronze-table", default=_BRONZE_METER_RAW)
+    parser.add_argument("--silver-table", default=_SILVER_INTERVAL)
     parser.add_argument("--checkpoint-path", default=DEFAULT_CHECKPOINT_PATH)
     parser.add_argument(
         "--trigger",
