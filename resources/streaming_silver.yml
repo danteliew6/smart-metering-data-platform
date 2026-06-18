@@ -34,9 +34,15 @@ resources:
             data_security_mode: SINGLE_USER
             single_user_name: ${workspace.current_user.userName}
             spark_version: "15.4.x-scala2.12"
-            node_type_id: "m5d.large"
+            # Sized for the 1M-meter workload: each 30s micro-batch parses + dedups
+            # ~1M rows and MERGEs them (keep-last on meter_id+event_ts) into a
+            # silver_interval that grows into the tens of millions of rows -- a
+            # shuffle-heavy, memory-hungry MERGE. Use a memory-optimized r5d type
+            # (NVMe-backed local disk for shuffle/spill) instead of the m5d.large,
+            # at a fixed 8 workers (~256 GiB executor memory total).
+            node_type_id: "r5d.2xlarge"
             # Fixed-size cluster: never autoscale a streaming workload.
-            num_workers: 2
+            num_workers: 8
             custom_tags:
               project: smart-metering
               layer: silver

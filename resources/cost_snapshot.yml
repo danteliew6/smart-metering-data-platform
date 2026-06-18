@@ -7,16 +7,26 @@
 # cost_attribution/README.md).
 #
 # It depends on nothing else and is PAUSED by default -- enable the schedule
-# only when the billing tables are wired up in the workspace. The single task
-# runs on its own small task-scoped classic cluster, tagged like every other
-# smart-metering workload (layer: serving, use_case: _cost_ops) so the snapshot
-# job's own DBUs are themselves attributable.
+# only when the billing tables are wired up in the workspace.
+#
+# COMPUTE: a BATCH task, so it runs on SERVERLESS jobs compute (notebook_task with
+# no new_cluster). COST ATTRIBUTION: this is a SINGLE-task job whose one use_case
+# is `_cost_ops`, so the job-level `tags` below carry the full
+# {project, layer, use_case, component} taxonomy -- and job tags DO propagate into
+# system.billing.usage.custom_tags for serverless jobs, so this serverless task
+# stays fully per-use_case attributable (unlike the multi-task medallion job; see
+# medallion_analytics.yml + cost_attribution/README.md).
 resources:
   jobs:
     smart_metering_cost_snapshot:
       name: "[${bundle.target}] smart-metering daily cost snapshot"
+      # Full tag taxonomy at the JOB level (single-task, single-use_case job), so
+      # the serverless usage record is attributable per use_case via custom_tags.
       tags:
         project: smart-metering
+        layer: serving
+        use_case: _cost_ops
+        component: cost_snapshot
       # 06:17 every day, server timezone. PAUSED so it never auto-runs until the
       # user explicitly enables it.
       schedule:
@@ -25,20 +35,7 @@ resources:
         pause_status: PAUSED
       tasks:
         - task_key: cost_snapshot
-          new_cluster:
-            # UC access mode: dedicated single-user so this cluster has Unity Catalog
-            # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "m5d.large"
-            num_workers: 1
-            custom_tags:
-              project: smart-metering
-              layer: serving
-              use_case: _cost_ops
-              component: cost_snapshot
-          # notebook_task (was python_wheel_task): the notebook adds the
+          # notebook_task on SERVERLESS (no new_cluster): the notebook adds the
           # bundle-synced files root to sys.path and calls
           # analytics.jobs.cost_snapshot.main() -- so `analytics` is imported
           # straight from the synced workspace files (no project wheel) and any
