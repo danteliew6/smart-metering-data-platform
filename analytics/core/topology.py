@@ -41,6 +41,12 @@ DEFAULT_CORR_THRESHOLD = 0.7
 # A meter needs at least this many overlapping intervals with another to be
 # eligible for a correlation edge.
 MIN_OVERLAP = 6
+# Upper bound on the number of meters fed into a single voltage-correlation
+# matrix. The correlation is O(meters^2), so an unbounded group is quadratically
+# expensive; a feeder with more meters than this is deterministically split into
+# sub-batches of at most this size (see :func:`map_topology_bounded`). 2000 keeps
+# each matrix at ~4M pairs, matching the CONTRACT spec ("groups of 2000 meters").
+DEFAULT_MAX_GROUP_METERS = 2000
 
 GOLD_GRID_TOPOLOGY_COLUMNS: tuple[str, ...] = (
     "meter_id",
@@ -190,3 +196,55 @@ def map_topology(
     out["agrees_with_declared"] = out["declared_transformer_id"] == out["dominant_transformer_id"]
 
     return out[cols]
+
+
+def chunk_meter_ids(meter_ids: list[str], max_group_meters: int) -> list[list[str]]:
+    """Split meter ids into deterministic sub-batches of at most ``max_group_meters``.
+
+    Meters are sorted first so the chunking is a pure function of the id set
+    (independent of input row order), which keeps the bounded clustering
+    reproducible. A non-positive ``max_group_meters`` disables sub-batching
+    (everything in one chunk).
+    """
+    ordered = sorted(set(meter_ids))
+    if max_group_meters <= 0 or len(ordered) <= max_group_meters:
+        return [ordered] if ordered else []
+    return [ordered[i : i + max_group_meters] for i in range(0, len(ordered), max_group_meters)]
+
+
+def map_topology_bounded(
+    silver_interval: pd.DataFrame,
+    *,
+    corr_threshold: float = DEFAULT_CORR_THRESHOLD,
+    max_group_meters: int = DEFAULT_MAX_GROUP_METERS,
+) -> pd.DataFrame:
+    """:func:`map_topology` with the correlation work bounded per sub-batch.
+
+    Transformer membership is only resolved among meters that already share a
+    (globally-unique) feeder, but a feeder can still hold far more meters than is
+    tractable for a single O(n^2) correlation matrix. This splits the feeder's
+    meters into sub-batches of at most ``max_group_meters`` (via
+    :func:`chunk_meter_ids`), runs the clusterer per sub-batch, and namespaces the
+    inferred cluster id with the sub-batch index so ids stay distinct across
+    chunks. Each correlation matrix is therefore at most
+    ``max_group_meters x max_group_meters`` regardless of feeder size.
+
+    Output columns are exactly :data:`GOLD_GRID_TOPOLOGY_COLUMNS`, unchanged from
+    :func:`map_topology`. When a feeder fits in a single sub-batch the per-meter
+    rows are identical to :func:`map_topology` apart from the ``c0-`` cluster-id
+    prefix.
+    """
+    cols = list(GOLD_GRID_TOPOLOGY_COLUMNS)
+    if silver_interval.empty:
+        return pd.DataFrame(columns=cols)
+
+    chunks = chunk_meter_ids(list(silver_interval["meter_id"].astype(str)), max_group_meters)
+    parts: list[pd.DataFrame] = []
+    for chunk_idx, chunk in enumerate(chunks):
+        sub = silver_interval[silver_interval["meter_id"].astype(str).isin(chunk)]
+        mapped = map_topology(sub, corr_threshold=corr_threshold)
+        mapped["inferred_cluster_id"] = (
+            "c" + str(chunk_idx) + "-" + mapped["inferred_cluster_id"].astype(str)
+        )
+        parts.append(mapped)
+    return pd.concat(parts, ignore_index=True)[cols]

@@ -83,18 +83,67 @@ def test_map_topology_by_feeder_namespaces_clusters() -> None:
     # The written DataFrame must match the documented Gold schema exactly
     # (feeder_id is the 8th column, carried through from the core).
     assert list(out.columns) == list(GOLD_GRID_TOPOLOGY_COLUMNS)
-    # Cluster ids are feeder-namespaced strings, so no collision across feeders.
+    # Cluster ids are namespaced by the GLOBALLY-UNIQUE feeder key
+    # (region|substation|feeder), so no collision across feeders. The fixture's
+    # default region/substation are R01/SS-001.
     a_clusters = set(out.loc[out["feeder_id"] == "FDR-001", "inferred_cluster_id"])
     b_clusters = set(out.loc[out["feeder_id"] == "FDR-002", "inferred_cluster_id"])
     assert a_clusters.isdisjoint(b_clusters)
-    assert all(c.startswith("FDR-001-") for c in a_clusters)
-    assert all(c.startswith("FDR-002-") for c in b_clusters)
+    assert all(c.startswith("R01|SS-001|FDR-001::") for c in a_clusters)
+    assert all(c.startswith("R01|SS-001|FDR-002::") for c in b_clusters)
+
+
+def test_map_topology_by_feeder_groups_by_globally_unique_key() -> None:
+    # feeder_id is NOT globally unique: the same FDR-001 label is reused under a
+    # different substation. Grouping must be by the (region, substation, feeder)
+    # chain, so these are TWO feeder groups -- not one. (Grouping on the bare
+    # feeder_id, the production bug, would collapse them into a single group.)
+    rows = shared_transformer_intervals(
+        "TX-0001", ["MTR-A1", "MTR-A2"], seed=1
+    ) + shared_transformer_intervals("TX-0100", ["MTR-B1", "MTR-B2"], seed=44)
+    df = to_frame(rows)
+    df["feeder_id"] = "FDR-001"  # identical bare feeder id for every meter
+    df.loc[df["meter_id"].isin(["MTR-A1", "MTR-A2"]), "substation_id"] = "SS-001"
+    df.loc[df["meter_id"].isin(["MTR-B1", "MTR-B2"]), "substation_id"] = "SS-002"
+
+    out = map_topology_by_feeder(df, corr_threshold=0.7)
+    # Distinct feeder namespaces == distinct composite keys == 2.
+    feeder_keys = {cid.split("::", 1)[0] for cid in out["inferred_cluster_id"]}
+    assert feeder_keys == {"R01|SS-001|FDR-001", "R01|SS-002|FDR-001"}
+    # The A-meters and B-meters never share a cluster despite the shared bare id.
+    a_clusters = set(out.loc[out["meter_id"].isin(["MTR-A1", "MTR-A2"]), "inferred_cluster_id"])
+    b_clusters = set(out.loc[out["meter_id"].isin(["MTR-B1", "MTR-B2"]), "inferred_cluster_id"])
+    assert a_clusters.isdisjoint(b_clusters)
+
+
+def test_map_topology_by_feeder_subbatches_large_feeder() -> None:
+    # One feeder with two correlated pairs. Cap groups at 2 meters -> the feeder
+    # is sub-batched into 2 chunks of <= 2, and each chunk's correlated pair
+    # still clusters together (correlation per bounded group works). All meters
+    # land under the same globally-unique feeder key.
+    rows = shared_transformer_intervals(
+        "TX-0001", ["MTR-A1", "MTR-A2"], seed=1
+    ) + shared_transformer_intervals("TX-0002", ["MTR-B1", "MTR-B2"], seed=44)
+    df = to_frame(rows)  # all share the default R01/SS-001/FDR-001 chain
+
+    out = map_topology_by_feeder(df, corr_threshold=0.7, max_group_meters=2).set_index("meter_id")
+    assert list(out.reset_index().columns) == list(GOLD_GRID_TOPOLOGY_COLUMNS)
+    # Sorted ids [A1,A2,B1,B2] -> chunk0={A1,A2}, chunk1={B1,B2}.
+    assert out.loc["MTR-A1", "inferred_cluster_id"] == out.loc["MTR-A2", "inferred_cluster_id"]
+    assert out.loc["MTR-B1", "inferred_cluster_id"] == out.loc["MTR-B2", "inferred_cluster_id"]
+    # Distinct sub-batch namespaces under the one feeder key.
+    keys = {cid.split("::", 1)[0] for cid in out["inferred_cluster_id"]}
+    assert keys == {"R01|SS-001|FDR-001"}
+    chunk_tags = {cid.split("::", 1)[1].split("-", 1)[0] for cid in out["inferred_cluster_id"]}
+    assert chunk_tags == {"c0", "c1"}
 
 
 def test_map_topology_by_feeder_empty() -> None:
     import pandas as pd
 
-    out = map_topology_by_feeder(pd.DataFrame(columns=["meter_id", "feeder_id"]))
+    out = map_topology_by_feeder(
+        pd.DataFrame(columns=["meter_id", "region_id", "substation_id", "feeder_id"])
+    )
     assert out.empty
 
 
@@ -117,9 +166,13 @@ def test_per_feeder_partition_matches_whole_frame() -> None:
 
     whole = map_topology_by_feeder(df, corr_threshold=0.7)
 
-    # Simulate the applyInPandas fan-out: one call per feeder group, concatenated.
+    # Simulate the applyInPandas fan-out: the Spark job groups by the composite
+    # (region, substation, feeder) key, so one call per composite group here.
     per_feeder = pd.concat(
-        [map_topology_by_feeder(grp, corr_threshold=0.7) for _, grp in df.groupby("feeder_id")],
+        [
+            map_topology_by_feeder(grp, corr_threshold=0.7)
+            for _, grp in df.groupby(["region_id", "substation_id", "feeder_id"])
+        ],
         ignore_index=True,
     )
 

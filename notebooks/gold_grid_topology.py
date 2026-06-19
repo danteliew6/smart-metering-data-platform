@@ -54,9 +54,11 @@ print(f"analytics import root: {_files_root}")
 from analytics.jobs.gold_grid_topology import main
 
 dbutils.widgets.text("silver_table", "")
+dbutils.widgets.text("max_group_meters", "")
 
 _param_map = [
     ("--silver-table", "silver_table"),
+    ("--max-group-meters", "max_group_meters"),
 ]
 argv: list[str] = []
 for _flag, _name in _param_map:
