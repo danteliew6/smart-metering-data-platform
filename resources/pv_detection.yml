@@ -1,0 +1,118 @@
+# Asset Bundle fragment for the PV Detection use case (daily ML).
+#
+# The PV half of EV/PV detection, split out of the combined classifier into its
+# OWN sized pipeline so its Databricks spend is independently attributable
+# (use_case `pv_detection`). EV stays on the combined medallion path
+# (medallion_analytics.yml -> gold_ev_pv_predictions), which is intentionally
+# left untouched; this job adds a parallel, dedicated PV pipeline:
+#
+#   train_pv  (analytics.ml.train_pv -> registers ...pv_classifier in UC)
+#     -> score_pv  (analytics.jobs.gold_pv_predictions -> gold_pv_predictions)
+#
+# Both tasks build features over the last 48h / 576 reads per meter (the new
+# default in analytics.ml.features), matching the EV detection lookback.
+#
+# COMPUTE: sized analogous to the EV/ML tasks -- a CLASSIC task-scoped
+# new_cluster (NOT serverless), SINGLE_USER access mode (so the cluster has Unity
+# Catalog enabled for UC tables + full Python / toPandas support), r5d.2xlarge
+# autoscaling 2->8. Classic task-scoped clusters each carry their own
+# custom_tags, which is what makes PER-USE_CASE cost attribution work
+# (system.billing.usage.custom_tags) at full fidelity -- the whole point of
+# splitting PV out. Each task's DRIVER is pinned on-demand (first_on_demand: 1)
+# so a reclaimed spot driver can't kill the run; workers stay SPOT_WITH_FALLBACK
+# for cost.
+#
+# LIBRARIES: scikit-learn (model) + mlflow (logging + UC Model Registry) as PyPI
+# cluster libraries, same as train_ev_pv / score_ev_pv; numpy/pandas ship with
+# DBR 15.4. No project wheel: `analytics` is imported from the synced bundle
+# files (sys.path bootstrap in the notebook).
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): every cluster carries the
+# full {project, layer, use_case, component} tag taxonomy so this use case's DBUs
+# are attributable per use_case. use_case is the canonical key `pv_detection`.
+resources:
+  jobs:
+    smart_metering_pv_detection:
+      name: "[${bundle.target}] smart-metering PV detection (daily ML)"
+      # Coarse job-level fallback tag (cluster-level custom_tags carry the detail).
+      tags:
+        project: smart-metering
+      # 05:10 every day, server timezone. PAUSED so it never auto-runs until the
+      # user explicitly enables the schedule.
+      schedule:
+        quartz_cron_expression: "0 10 5 * * ?"
+        timezone_id: "UTC"
+        pause_status: PAUSED
+      tasks:
+        # ML: train the dedicated PV classifier on Silver (device_type is free
+        # ground-truth) and register it to the UC Model Registry as pv_classifier.
+        - task_key: train_pv
+          # scikit-learn (model) + mlflow (logging + UC registry) as PyPI cluster
+          # libraries -- same rationale as train_ev_pv. numpy/pandas ship with DBR.
+          libraries:
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          new_cluster:
+            # Dedicated single-user so this cluster has Unity Catalog enabled (UC
+            # tables) and full Python / toPandas support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Memory-optimized r5d (NVMe local disk for shuffle/spill), autoscaling
+            # 2->8 with load -- same shape as the EV/ML tasks (custom_tags differ).
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            # Keep the DRIVER on-demand (first_on_demand: 1) so a reclaimed spot
+            # instance can't kill a long ML run mid-flight; workers stay
+            # SPOT_WITH_FALLBACK for cost.
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            custom_tags:
+              project: smart-metering
+              layer: ml
+              use_case: pv_detection
+              component: train_pv
+          # notebook_task: the notebook reads its widgets, adds the bundle-synced
+          # files root to sys.path, and calls analytics.ml.train_pv.main() -- so
+          # the `analytics` package is imported straight from the synced workspace
+          # files (no project wheel) and any exception surfaces in the notebook cell.
+          notebook_task:
+            notebook_path: ../notebooks/train_pv.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        # ML: batch-score the latest registered PV model -> gold_pv_predictions.
+        # Runs after training so it always picks up a freshly registered version.
+        - task_key: score_pv
+          depends_on:
+            - task_key: train_pv
+          libraries:
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            custom_tags:
+              project: smart-metering
+              layer: ml
+              use_case: pv_detection
+              component: score_pv
+          notebook_task:
+            notebook_path: ../notebooks/score_pv.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"

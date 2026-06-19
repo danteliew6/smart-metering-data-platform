@@ -25,6 +25,10 @@ GOLD_EV_PV_DETECTION = f"{_PREFIX}.gold_ev_pv_detection"
 GOLD_GRID_TOPOLOGY = f"{_PREFIX}.gold_grid_topology"
 # Gold output of the supervised EV/PV classifier batch-inference job (analytics.ml).
 GOLD_EV_PV_PREDICTIONS = f"{_PREFIX}.gold_ev_pv_predictions"
+# Gold output of the dedicated PV-only batch-inference job -- the PV half of
+# EV/PV detection split into its own sized pipeline (use_case pv_detection;
+# analytics.jobs.gold_pv_predictions / analytics.ml.train_pv).
+GOLD_PV_PREDICTIONS = f"{_PREFIX}.gold_pv_predictions"
 # Gold cost-attribution snapshot: prior-day tagged Databricks spend per use_case,
 # written by analytics/jobs/cost_snapshot.py. This is the canonical
 # cost-attribution contract the app reads -- system.billing is NOT real-time
