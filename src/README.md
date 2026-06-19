@@ -102,12 +102,21 @@ relationship `apparent² = active² + reactive²` on `|active_power_w|`.
 
 ### Topology bound
 
-`transformer_id` is formatted `TX-%04d` and the schema pattern is `^TX-\d{4}$`
-(max `TX-9999`). The default fan-out
-(`8 × 4 × 6 × 12 = 2304` transformers) stays well inside this. **If you scale
-the fan-out so the global transformer count exceeds 9999, widen both the
-zero-pad width in `generator.py` and the schema pattern in `schema.py`** — they
-must stay in lock-step or messages will fail validation.
+Every topology id encodes its **global** index, so it is unique across the
+whole fleet: `region_id` = `R%02d`, `substation_id` = `SS-%03d`, `feeder_id` =
+`FDR-%03d`, `transformer_id` = `TX-%04d`. The default fan-out
+(`8 × 5 × 10 × 20 = 8000` transformers) yields 8 regions, 40 substations, 400
+feeders and 8000 transformers — so `count(distinct …_id)` at each level equals
+the running fan-out product (not a small local index that repeats across the
+tree). At the 1M-meter full scale that is ~125 meters per transformer, inside
+the 50–200 target.
+
+The chosen counts keep every global index inside the schema id-pattern widths
+(`^R\d{2}$` ≤ 99, `^SS-\d{3}$` / `^FDR-\d{3}$` ≤ 999, `^TX-\d{4}$` ≤ 9999), so
+the message schema in `schema.py` is unchanged. **If you scale the fan-out so a
+global count exceeds its pattern width (e.g. >9999 transformers), widen both the
+zero-pad width in `generator.py` and the matching pattern in `schema.py`** —
+they must stay in lock-step or messages will fail validation.
 
 ### Run as a bounded batch (NDJSON to stdout or a file)
 
