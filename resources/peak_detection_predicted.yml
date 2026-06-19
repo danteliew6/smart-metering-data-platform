@@ -1,0 +1,90 @@
+# Asset Bundle fragment for the Daily PREDICTED Peak Detection use case.
+#
+# Daily BATCH job: analyse the TRANSFORMER forecast aggregate
+# (gold_transformer_forecast_agg, produced by the transformer_forecast_agg job)
+# over its next-24h / 288-step horizon and, for every transformer, find the
+# PREDICTED peak — the forecast step with the maximum predicted_w plus the
+# forecast_ts / horizon_step it occurs at — writing a NEW Gold table
+# gold_peak_predicted. It also builds an optional COINCIDENT feeder-level rollup
+# gold_peak_predicted_feeder. The reduction is DISTRIBUTED (a Spark row_number
+# window over partitionBy(transformer_id); the feeder rollup is a groupBy sum +
+# window), so it scales to 1M transformers x 288 steps without ever collecting the
+# forecast set to the driver. See analytics/jobs/peak_detection_predicted.py.
+#
+# Unlike the always-on ACTUAL peak stream (resources/peak_detection_actual.yml),
+# this is a bounded daily batch, so it IS scheduled (PAUSED) and runs on an
+# autoscaling classic cluster.
+#
+# COMPUTE: a distributed Spark window/aggregation over a large Gold table, so it
+# runs on a CLASSIC task-scoped new_cluster (NOT serverless) — same rationale as
+# transformer_forecast_agg / site_forecast: classic task-scoped clusters each
+# carry their own custom_tags, which is what makes PER-USE_CASE cost attribution
+# work (system.billing.usage.custom_tags) at full fidelity. SINGLE_USER access
+# mode so the cluster has Unity Catalog enabled (UC tables) and full Python support.
+#
+# LIBRARIES: none. The job uses only the Spark DataFrame API (window + groupBy +
+# sum), which ships with DBR 15.4 — so no PyPI cluster libraries are attached.
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): the cluster carries the
+# full {project, layer, use_case, component} tag taxonomy so this use case's DBUs
+# are attributable per use_case via system.billing.usage.custom_tags. use_case is
+# the canonical key `peak_detection_predicted` — predicted (forecast) peak
+# detection is its own first-class use_case, distinct from the real-time
+# `peak_detection_actual` stream.
+resources:
+  jobs:
+    smart_metering_peak_detection_predicted:
+      name: "[${bundle.target}] smart-metering predicted peak detection (daily)"
+      # Coarse job-level fallback tag (the cluster-level custom_tags carry the
+      # full per-use_case detail).
+      tags:
+        project: smart-metering
+      # 05:40 every day, server timezone (after the 05:10 transformer_forecast_agg
+      # job has produced gold_transformer_forecast_agg). PAUSED so it never
+      # auto-runs until the user explicitly enables the schedule.
+      schedule:
+        quartz_cron_expression: "0 40 5 * * ?"
+        timezone_id: "UTC"
+        pause_status: PAUSED
+      tasks:
+        - task_key: peak_detection_predicted
+          new_cluster:
+            # Dedicated single-user so this cluster has Unity Catalog enabled (UC
+            # tables) and full Python support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Memory-optimized r5d (NVMe local disk for shuffle/spill), autoscaling
+            # 2->8 with load — the row_number window + feeder groupBy shuffle
+            # cleanly across workers at fleet scale. Same shape as the heavy
+            # transformer_forecast_agg / site_forecast tasks (custom_tags differ
+            # per use_case).
+            node_type_id: "r5d.2xlarge"
+            # Keep the DRIVER on-demand (first_on_demand: 1) so a reclaimed spot
+            # instance can't kill a long reduction mid-flight; workers stay
+            # SPOT_WITH_FALLBACK for cost. (Other job clusters were dying when AWS
+            # reclaimed a spot driver.)
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: peak_detection_predicted
+              component: peak_detection_predicted
+          # notebook_task: the notebook reads its widgets, adds the bundle-synced
+          # files root to sys.path, and calls
+          # analytics.jobs.peak_detection_predicted.main() — so the `analytics`
+          # package is imported straight from the synced workspace files (no project
+          # wheel) and any exception surfaces in the notebook cell.
+          notebook_task:
+            notebook_path: ../notebooks/peak_detection_predicted.py
+            base_parameters:
+              forecast_agg_table: "${var.catalog}.${var.schema}.gold_transformer_forecast_agg"
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+              peak_table: "${var.catalog}.${var.schema}.gold_peak_predicted"
+              feeder_peak_table: "${var.catalog}.${var.schema}.gold_peak_predicted_feeder"
+              feeder_rollup: "true"
