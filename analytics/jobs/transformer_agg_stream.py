@@ -262,7 +262,13 @@ def run(config: TransformerAggStreamConfig) -> None:
 
     spark = get_or_create_spark("transformer_agg_live_stream")
 
-    stream = spark.readStream.table(config.silver_table)
+    # skipChangeCommits: silver_interval is written by BOTH the stream_silver
+    # foreachBatch MERGE (keep-last upsert) and the batch build_silver overwrite,
+    # so it accrues non-append (update/overwrite) Delta commits. A plain Delta
+    # streaming read THROWS on those ("Detected a data update"); this option tells
+    # the read to tolerate (skip) change commits and process only newly appended
+    # data -- the correct semantics for a live downstream aggregation.
+    stream = spark.readStream.option("skipChangeCommits", "true").table(config.silver_table)
 
     writer = (
         stream.writeStream.outputMode("update")
