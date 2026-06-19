@@ -7,8 +7,10 @@ import pandas as pd
 
 from analytics.core.topology import (
     GOLD_GRID_TOPOLOGY_COLUMNS,
+    chunk_meter_ids,
     cluster_by_voltage_correlation,
     map_topology,
+    map_topology_bounded,
 )
 from tests.fixtures_analytics import shared_transformer_intervals, to_frame
 
@@ -78,3 +80,57 @@ def test_empty_frame() -> None:
     )
     assert out.empty
     assert list(out.columns) == list(GOLD_GRID_TOPOLOGY_COLUMNS)
+
+
+def test_chunk_meter_ids_bounds_and_covers() -> None:
+    # 4500 meters, cap 2000 -> 3 deterministic chunks of <= 2000 covering all ids.
+    ids = [f"MTR-{i:06d}" for i in range(4500)]
+    chunks = chunk_meter_ids(ids, 2000)
+    assert [len(c) for c in chunks] == [2000, 2000, 500]
+    assert all(len(c) <= 2000 for c in chunks)
+    assert sorted(m for c in chunks for m in c) == sorted(ids)
+    # Chunks are disjoint and order-independent (sorted before slicing).
+    assert chunk_meter_ids(list(reversed(ids)), 2000) == chunks
+
+
+def test_chunk_meter_ids_single_chunk_when_under_cap() -> None:
+    assert chunk_meter_ids(["b", "a", "c"], 2000) == [["a", "b", "c"]]
+    assert chunk_meter_ids([], 2000) == []
+
+
+def test_map_topology_bounded_subbatches_and_preserves_schema() -> None:
+    # Two correlated pairs on one feeder; cap at 2 meters forces two sub-batches.
+    rows = shared_transformer_intervals(
+        "TX-0001", ["MTR-A1", "MTR-A2"], seed=1
+    ) + shared_transformer_intervals("TX-0002", ["MTR-B1", "MTR-B2"], seed=44)
+    out = map_topology_bounded(to_frame(rows), corr_threshold=0.7, max_group_meters=2)
+
+    assert list(out.columns) == list(GOLD_GRID_TOPOLOGY_COLUMNS)
+    assert set(out["meter_id"]) == {"MTR-A1", "MTR-A2", "MTR-B1", "MTR-B2"}
+    indexed = out.set_index("meter_id")
+    # Correlation still works WITHIN each bounded sub-batch.
+    assert (
+        indexed.loc["MTR-A1", "inferred_cluster_id"] == indexed.loc["MTR-A2", "inferred_cluster_id"]
+    )
+    assert (
+        indexed.loc["MTR-B1", "inferred_cluster_id"] == indexed.loc["MTR-B2", "inferred_cluster_id"]
+    )
+    # Two distinct sub-batch namespaces (c0-*, c1-*).
+    assert {cid.split("-", 1)[0] for cid in out["inferred_cluster_id"]} == {"c0", "c1"}
+
+
+def test_map_topology_bounded_matches_map_topology_when_under_cap() -> None:
+    # With a cap above the meter count there is a single sub-batch, so the rows
+    # equal map_topology apart from the "c0-" cluster-id prefix.
+    df = _two_transformer_frame()
+    bounded = map_topology_bounded(df, corr_threshold=0.7, max_group_meters=2000)
+    base = map_topology(df, corr_threshold=0.7)
+    assert all(cid.startswith("c0-") for cid in bounded["inferred_cluster_id"])
+    stripped = bounded.assign(
+        inferred_cluster_id=bounded["inferred_cluster_id"].str.replace("c0-", "", n=1)
+    )
+    sort_keys = ["meter_id"]
+    pd.testing.assert_frame_equal(
+        stripped.sort_values(sort_keys).reset_index(drop=True),
+        base.astype({"inferred_cluster_id": str}).sort_values(sort_keys).reset_index(drop=True),
+    )

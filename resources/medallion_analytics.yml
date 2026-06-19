@@ -196,6 +196,12 @@ resources:
             notebook_path: ../notebooks/gold_grid_topology.py
             base_parameters:
               silver_table: "${var.catalog}.${var.schema}.silver_interval"
+              # Cap meters per voltage-correlation matrix. feeder_id is not
+              # globally unique (reused across substations), so the job groups by
+              # the (region_id, substation_id, feeder_id) chain and sub-batches
+              # each feeder into <= this many meters, keeping every correlation
+              # matrix O(2000^2) and the job tractable at 1M-meter scale.
+              max_group_meters: "2000"
 
         # ML: train the supervised EV/PV classifier on Silver (device_type is
         # free ground-truth) and register it to the UC Model Registry.
