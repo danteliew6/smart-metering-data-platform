@@ -1,0 +1,73 @@
+# Asset Bundle fragment for the CONTINUOUS ACTUAL Peak Detection stream.
+#
+# This is a STANDALONE, forever-running Structured Streaming job
+# (analytics/jobs/peak_detection_actual_stream.py):
+# readStream.option("skipChangeCommits","true").table(gold_transformer_agg_live) ->
+# foreachBatch that, per (transformer_id, day), tracks the running intraday MAX
+# load metric (default total_apparent_power_va) and the event_ts it occurred at,
+# then keep-MAX MERGE-upserts into a NEW Gold table gold_peak_actual; it also
+# maintains an optional feeder-level rollup gold_peak_actual_feeder. Checkpointed
+# under the shared checkpoints volume.
+#
+# It is deliberately NOT part of the medallion_analytics Gold DAG nor the
+# e2e_pipeline: because the stream never terminates it could never satisfy a
+# depends_on edge, so wiring it in would deadlock dependent tasks. It runs
+# alongside the bronze_ingest / streaming_silver / transformer_agg_stream streams
+# as another always-on job, consuming the live transformer aggregate those produce.
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): runs on its own
+# task-scoped new_cluster carrying custom_tags. Actual (real-time) peak detection
+# is its own first-class use_case ('peak_detection_actual'), so its continuous DBU
+# cost is attributable separately. Fixed-size cluster -- a streaming workload is
+# never autoscaled.
+resources:
+  jobs:
+    smart_metering_peak_detection_actual:
+      name: "[${bundle.target}] smart-metering actual peak detection (real-time)"
+      # Coarse job-level fallback tag (cluster-level tags carry the detail).
+      tags:
+        project: smart-metering
+      tasks:
+        - task_key: stream_peak_detection_actual
+          new_cluster:
+            # UC access mode: dedicated single-user so this cluster has Unity Catalog
+            # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Memory-optimized r5d type (NVMe-backed local disk for shuffle/spill),
+            # matching the transformer_agg_stream sizing: each micro-batch pulls a
+            # slice of the live aggregate to pandas, reduces it to per-(transformer,
+            # day) peaks, and keep-MAX MERGEs into a growing Gold table.
+            node_type_id: "r5d.2xlarge"
+            # On-demand DRIVER protection for an always-on stream: a spot driver
+            # reclaimed by AWS kills the whole query (root-caused as the crash on
+            # the other always-on jobs). first_on_demand: 1 pins the driver to an
+            # on-demand instance while workers may still use spot with fallback.
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            # Fixed-size cluster: never autoscale a streaming workload.
+            num_workers: 4
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: peak_detection_actual
+              component: peak_detection_actual_stream
+          # notebook_task: the notebook reads its widgets, adds the bundle-synced
+          # files root to sys.path, and calls
+          # analytics.jobs.peak_detection_actual_stream.main() -- so the `analytics`
+          # package is imported straight from the synced workspace files (no
+          # project wheel), and any exception surfaces in the notebook cell. The
+          # CLI flags map 1:1 onto base_parameters, which the notebook reads via
+          # dbutils.widgets and reassembles into the module's argv.
+          notebook_task:
+            notebook_path: ../notebooks/peak_detection_actual_stream.py
+            base_parameters:
+              source_table: "${var.catalog}.${var.schema}.gold_transformer_agg_live"
+              peak_table: "${var.catalog}.${var.schema}.gold_peak_actual"
+              feeder_peak_table: "${var.catalog}.${var.schema}.gold_peak_actual_feeder"
+              checkpoint_path: "/Volumes/${var.catalog}/${var.schema}/checkpoints/peak_actual_stream"
+              trigger: "5 minutes"
+              metric: "total_apparent_power_va"
+              feeder_rollup: "true"
