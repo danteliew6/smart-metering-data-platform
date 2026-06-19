@@ -42,13 +42,29 @@ FEATURE_COLUMNS: tuple[str, ...] = (
 # Columns identifying a meter, carried alongside the features (not fed to the model).
 ID_COLUMNS: tuple[str, ...] = ("meter_id", "device_type")
 
-# Silver columns the feature builder consumes.
+# Per-meter event-time column used to order a meter's interval series so the
+# lookback window keeps the most RECENT reads (see LOOKBACK_READS).
+TS_COLUMN: str = "event_ts"
+
+# Recent-history lookback. EV/PV detection is a *daily* job that only needs each
+# meter's recent behaviour, so features are built from the last LOOKBACK_READS
+# reads per meter rather than the meter's whole Silver history. At the 5-minute
+# interval cadence 576 reads == the last 48 hours -- this is the default for both
+# training and batch scoring (the medallion jobs pick it up via this code, no
+# YAML/widget change needed). Override per-call via build_features(..., lookback_reads=N),
+# or pass None / a non-positive value to disable windowing and use full history.
+LOOKBACK_READS: int = 576
+
+# Silver columns the feature builder consumes. TS_COLUMN is included so the read
+# pulls the event-time needed to order each meter's lookback window; it is used
+# only for windowing and is never itself a model feature.
 NEEDED_COLUMNS: tuple[str, ...] = (
     "meter_id",
     "device_type",
     "active_power_w",
     "energy_export_wh",
     "current_a_avg",
+    TS_COLUMN,
 )
 
 
@@ -110,13 +126,51 @@ def meter_features(
     }
 
 
-def build_features(silver_interval: pd.DataFrame) -> pd.DataFrame:
+def lookback_window(
+    grp: pd.DataFrame,
+    *,
+    lookback_reads: int | None = LOOKBACK_READS,
+    ts_col: str = TS_COLUMN,
+) -> pd.DataFrame:
+    """Restrict one meter's interval rows to its most-recent ``lookback_reads``.
+
+    Orders the group by ``ts_col`` ascending and keeps the trailing window, so
+    the features see only recent behaviour (default: the last 48h == 576 reads
+    at 5-min cadence). Graceful at the edges:
+
+    * fewer than ``lookback_reads`` rows -> the whole (sorted) group is kept (no
+      padding -- ``n_intervals`` records the true count downstream);
+    * ``lookback_reads`` is ``None`` or non-positive -> windowing is disabled and
+      the group is returned unchanged (full history);
+    * ``ts_col`` absent -> cannot order by time, so the trailing ``lookback_reads``
+      rows in existing order are kept (still bounds the window correctly for the
+      common case where Silver is already event-time ordered).
+    """
+    if lookback_reads is None or lookback_reads <= 0:
+        return grp
+    ordered = grp.sort_values(ts_col) if ts_col in grp.columns else grp
+    if len(ordered) <= lookback_reads:
+        return ordered
+    return ordered.tail(lookback_reads)
+
+
+def build_features(
+    silver_interval: pd.DataFrame,
+    *,
+    lookback_reads: int | None = LOOKBACK_READS,
+    ts_col: str = TS_COLUMN,
+) -> pd.DataFrame:
     """Build the per-meter feature matrix from a Silver-interval frame.
 
     Returns one row per meter with ``meter_id``, ``device_type`` and the
     :data:`FEATURE_COLUMNS`, in that order. ``device_type`` is carried through
     for label derivation (training) and reporting (inference); it is never a
     model input.
+
+    Each meter's series is first restricted to its most-recent
+    ``lookback_reads`` reads (default :data:`LOOKBACK_READS` == last 48h at 5-min
+    cadence) via :func:`lookback_window`; pass ``lookback_reads=None`` to build
+    over the full history instead.
     """
     out_columns = [*ID_COLUMNS, *FEATURE_COLUMNS]
     if silver_interval.empty:
@@ -124,11 +178,12 @@ def build_features(silver_interval: pd.DataFrame) -> pd.DataFrame:
 
     rows: list[dict[str, object]] = []
     for meter_id, grp in silver_interval.groupby("meter_id", sort=True):
-        device_type = str(grp["device_type"].iloc[0]) if "device_type" in grp else ""
+        window = lookback_window(grp, lookback_reads=lookback_reads, ts_col=ts_col)
+        device_type = str(window["device_type"].iloc[0]) if "device_type" in window else ""
         feats = meter_features(
-            grp["active_power_w"].to_numpy(dtype=np.float64),
-            grp["energy_export_wh"].to_numpy(dtype=np.float64),
-            grp["current_a_avg"].to_numpy(dtype=np.float64),
+            window["active_power_w"].to_numpy(dtype=np.float64),
+            window["energy_export_wh"].to_numpy(dtype=np.float64),
+            window["current_a_avg"].to_numpy(dtype=np.float64),
             meter_id=str(meter_id),
         )
         rows.append({"meter_id": str(meter_id), "device_type": device_type, **feats})
