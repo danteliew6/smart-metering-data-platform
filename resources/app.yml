@@ -13,14 +13,23 @@
 # MECHANISM (verified against `databricks bundle schema`, CLI v1.3.0):
 #   * `git_repository` — names the backing repository. Required subfields:
 #     provider, url.
-#   * `git_source` — pins the ref to deploy (branch/tag/commit) and the path
-#     within the repo to serve from (source_code_path). The app source lives at
-#     the REPO ROOT (app.yaml, app/, cost_model/, requirements.txt), so
-#     source_code_path is "." .
+#   * `git_source` — pins the ref to deploy (branch/tag/commit). The app source
+#     lives at the REPO ROOT (app.yaml, app/, cost_model/, requirements.txt).
 # The two are used together: git_repository says WHERE the repo is, git_source
-# says WHICH ref + subpath to deploy. With git-backing there is NO top-level
+# says WHICH ref to deploy. With git-backing there is NO top-level
 # `source_code_path` (that field is only for bundle-uploaded workspace files,
 # which this workspace rejects).
+#
+# DO NOT set git_source.source_code_path to "." . The Apps git-backed runtime
+# does NOT resolve the literal "." to the repo root — it fails to locate the
+# manifest and the deployment dies with:
+#   [BUILD] [ERROR] Error deploying app: error loading app spec from app.yml
+#   FAILED — "No command to run and no Python file found. Please add a
+#            'command' field to your app.yml file."
+# even though app.yaml at the root has a valid `command`. To serve from the repo
+# root you OMIT source_code_path entirely — per the App deployment schema,
+# "If not specified, the root of the repository is used." Verified: omitting it
+# deploys SUCCEEDED + app RUNNING; setting "." fails. See docs/DEPLOY_APP.md.
 #
 # OWNERSHIP / AUTHENTICATION: this repo is owned by the user's PERSONAL GitHub
 # account `danteliew6` and is PUBLIC. `provider: gitHub` is the repo's provider
@@ -39,8 +48,9 @@
 #
 # The run command and environment still live in the repo-root app.yaml (NOT this
 # file) — gunicorn `app.main:server` and the `app` package's `cost_model` import
-# both resolve off the repo root, which is exactly what source_code_path "."
-# selects.
+# both resolve off the repo root, which is exactly what OMITTING source_code_path
+# selects (the Apps git runtime serves the repo root when source_code_path is
+# absent; do NOT set it to "." — that breaks the deploy, see the header comment).
 #
 # Tagging: the DABs App resource schema has no `tags` field (unlike jobs), so
 # the platform tag set for this resource — project=smart-metering,
@@ -58,8 +68,9 @@ resources:
       git_repository:
         provider: gitHub
         url: https://github.com/danteliew6/smart-metering-data-platform
-      # WHICH ref + subpath to deploy. Branch `main`; the app source (app.yaml,
-      # app/, cost_model/, requirements.txt) is at the repo root, so "." .
+      # WHICH ref to deploy. Branch `main`. The app source (app.yaml, app/,
+      # cost_model/, requirements.txt) is at the repo root, so source_code_path
+      # is OMITTED — the git-backed runtime then serves from the repo root.
+      # (Setting it to "." breaks the deploy; see the header comment.)
       git_source:
         branch: main
-        source_code_path: "."

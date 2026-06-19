@@ -18,7 +18,8 @@ the app's own service principal.
 - Runtime manifest: [`app.yaml`](../app.yaml) at the repo root (run command +
   env). The app source root is the repo root, because the gunicorn entrypoint
   `app.main:server` and the `app` package's `cost_model` import both resolve
-  off it — which is exactly what `git_source.source_code_path: "."` selects.
+  off it. To serve from the repo root, `git_source.source_code_path` is
+  **omitted** (not set to `"."` — see [the gotcha](#gotcha-source_code_path--breaks-the-deploy)).
 - Python deps: [`requirements.txt`](../requirements.txt) (the Apps runtime runs
   `pip install -r requirements.txt`).
 
@@ -43,18 +44,51 @@ resources:
         provider: gitHub        # provider enum, NOT the credential auth type
         url: https://github.com/danteliew6/smart-metering-data-platform
       git_source:
-        branch: main
-        source_code_path: "."   # app source is at the repo root
+        branch: main            # source_code_path OMITTED → serves repo root
 ```
 
 - `git_repository` (subfields `provider`, `url`) says **where** the repo is.
-- `git_source` (subfields `branch`/`tag`/`commit` + `source_code_path`) pins
-  **which** ref + subpath to deploy.
+- `git_source` (subfields `branch`/`tag`/`commit` [+ optional
+  `source_code_path`]) pins **which** ref to deploy. We omit `source_code_path`
+  so the runtime serves the **repo root** — see the gotcha below.
 - Both fields are present on the App resource in the bundle schema shipped with
   the CLI in use here (**v1.3.0**) — verify with
   `databricks bundle schema | grep -A2 git_repository`.
 - There is **no** top-level `source_code_path` — that field is only for
   bundle-uploaded workspace files, which this workspace rejects.
+
+### Gotcha: `source_code_path: "."` breaks the deploy
+
+**Symptom.** A git-backed deploy fails even though `app.yaml` at the repo root
+has a valid `command`:
+
+```text
+[BUILD] [INFO]  Cloning git repository: …/smart-metering-data-platform (branch: main)
+[BUILD] [INFO]  Successfully downloaded and extracted git repository
+[BUILD] [ERROR] Error deploying app: error loading app spec from app.yml
+```
+```text
+active_deployment: FAILED
+  "No command to run and no Python file found. Please add a 'command' field
+   to your app.yml file."
+```
+
+**Root cause.** The deployment was configured with `git_source.source_code_path:
+"."`. The Apps git-backed runtime clones/extracts the repo fine, but it does
+**not** resolve the literal `"."` to the repo root, so it never finds the
+root `app.yaml` and reports "no command". The manifest, its `command` list, and
+its location are all correct — the bad value is the `"."`.
+
+**Fix.** **Omit** `source_code_path`. Per the App-deployment schema
+(`databricks bundle schema`, CLI v1.3.0):
+
+> `git_source.source_code_path` — "Relative path to the app source code within
+> the Git repository. **If not specified, the root of the repository is used.**"
+
+So "repo root" is expressed by leaving the field out, *not* by `"."`. Verified
+on `fevm-dante-classic-stable`: omitting it → deployment **SUCCEEDED**, app
+**RUNNING**; setting `"."` → **FAILED** with the error above. Same commit, same
+`app.yaml` — the only difference is the presence of `source_code_path`.
 
 ### Repo ownership and Git authentication
 
@@ -130,6 +164,30 @@ databricks bundle run smart_metering_app -t dev -p fevm-dante-classic-stable
 >
 > First `bundle run` can take a few minutes while the app's compute starts, the
 > repo is cloned, and `pip install -r requirements.txt` runs.
+
+### Verified one-shot deploy (no full `bundle deploy`)
+
+Once the app resource exists, you can (re)deploy **just the app** from `main`
+without touching any other bundle resource (jobs, the medallion pipeline) by
+triggering a git-backed deployment directly. This is the exact command verified
+to take the app to **RUNNING** on `fevm-dante-classic-stable` — note
+`git_source` carries **no** `source_code_path` (serves repo root; see the
+[gotcha](#gotcha-source_code_path--breaks-the-deploy)):
+
+```bash
+cat > /tmp/deploy.json <<'JSON'
+{ "mode": "SNAPSHOT", "git_source": { "branch": "main" } }
+JSON
+
+databricks apps deploy smart-metering-app \
+  --json @/tmp/deploy.json -p fevm-dante-classic-stable
+```
+
+A successful response shows `status.state: SUCCEEDED` ("App started
+successfully") and resolves `git_source.resolved_commit` to the tip of `main`.
+The app repository (`git_repository`) is taken from the existing app config, so
+the body only needs the ref. Use `--mode AUTO_SYNC` instead of `SNAPSHOT` to
+keep the app tracking new commits on `main` automatically.
 
 ## 2. Get the URL
 
