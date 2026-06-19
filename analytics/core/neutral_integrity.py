@@ -24,6 +24,11 @@ import pandas as pd
 # Minimum intervals required to fit a meaningful regression.
 MIN_POINTS = 8
 
+# Lookback windows (in days) the windowed detector evaluates each run. 24h / 7d
+# / 14d / 28d give a short-term "is something happening right now" view plus
+# progressively longer baselines so a slow drift and an abrupt flip both surface.
+WINDOW_DAYS: tuple[int, ...] = (1, 7, 14, 28)
+
 # A meter is flagged when its fault score exceeds this. The score is a unitless
 # blend (see :func:`score_meter`) calibrated so healthy meters sit well below
 # 1.0 and faulted meters (with the generator's seeded distortion) sit above it.
@@ -152,3 +157,142 @@ def detect_neutral_integrity(
             )
         )
     return pd.DataFrame([asdict(r) for r in results])
+
+
+# ── Windowed detection (24h / 7d / 14d / 28d) ────────────────────────────────
+
+# Columns of the windowed Gold payload (gold_neutral_integrity_windows). The
+# job appends ``computed_at`` (a Spark timestamp) on write -- the pure core
+# stays time-free so it is deterministic and unit-testable.
+WINDOW_RESULT_COLUMNS: tuple[str, ...] = (
+    "meter_id",
+    "window_days",
+    "slope",
+    "intercept",
+    "r_squared",
+    "fault_score",
+    "is_suspect",
+)
+
+# Columns of the detection-event log (gold_neutral_fault_events). The job
+# appends ``detected_at`` on write (same rationale as above).
+FAULT_EVENT_COLUMNS: tuple[str, ...] = (
+    "meter_id",
+    "window_days",
+    "event_type",
+    "fault_score",
+    "r_squared",
+    "slope",
+    "previous_fault_score",
+)
+
+# The only event type emitted today: a meter that was NOT suspect in the prior
+# snapshot for a given window and IS suspect now -- a clean->suspect flip.
+EVENT_SUSPECT_FLIP = "suspect_flip"
+
+
+def filter_to_window(
+    silver_interval: pd.DataFrame,
+    window_days: int,
+    *,
+    anchor: pd.Timestamp | str | None = None,
+) -> pd.DataFrame:
+    """Return the Silver rows whose ``event_ts`` falls in the last ``window_days``.
+
+    The window is ``(anchor - window_days, anchor]`` where ``anchor`` defaults
+    to the latest observed ``event_ts`` in the frame (so the filter is anchored
+    to the data, not wall-clock -- deterministic and testable, and robust to a
+    late/early batch). Rows on the cutoff boundary are kept (``>=``).
+    """
+    if silver_interval.empty:
+        return silver_interval
+    ts = pd.to_datetime(silver_interval["event_ts"], utc=True)
+    anchor_ts = pd.to_datetime(anchor, utc=True) if anchor is not None else ts.max()
+    cutoff = anchor_ts - pd.Timedelta(days=window_days)
+    return silver_interval[ts >= cutoff]
+
+
+def detect_neutral_integrity_windows(
+    silver_interval: pd.DataFrame,
+    *,
+    windows: tuple[int, ...] = WINDOW_DAYS,
+    threshold: float = DEFAULT_FAULT_THRESHOLD,
+    anchor: pd.Timestamp | str | None = None,
+) -> pd.DataFrame:
+    """Run the per-meter V~I regression over each lookback window.
+
+    For every window in ``windows`` the Silver frame is filtered to the last N
+    days (:func:`filter_to_window`) and scored with the existing per-meter OLS
+    detector (:func:`detect_neutral_integrity`). Returns one row per
+    (meter, window) with the regression diagnostics + verdict -- the
+    ``gold_neutral_integrity_windows`` payload (minus ``computed_at``, which the
+    job stamps on write).
+    """
+    if silver_interval.empty:
+        return pd.DataFrame(columns=list(WINDOW_RESULT_COLUMNS))
+    # Anchor once across all windows so every window shares the same reference
+    # point (otherwise a shorter window with an earlier max would drift).
+    ts = pd.to_datetime(silver_interval["event_ts"], utc=True)
+    anchor_ts = pd.to_datetime(anchor, utc=True) if anchor is not None else ts.max()
+
+    frames: list[pd.DataFrame] = []
+    for window_days in windows:
+        scored = detect_neutral_integrity(
+            filter_to_window(silver_interval, window_days, anchor=anchor_ts),
+            threshold=threshold,
+        )
+        if scored.empty:
+            continue
+        scored = scored.assign(window_days=int(window_days))
+        frames.append(scored[list(WINDOW_RESULT_COLUMNS)])
+    if not frames:
+        return pd.DataFrame(columns=list(WINDOW_RESULT_COLUMNS))
+    return pd.concat(frames, ignore_index=True)
+
+
+def detect_neutral_fault_events(
+    current_windows: pd.DataFrame,
+    previous_windows: pd.DataFrame | None = None,
+    *,
+    threshold: float = DEFAULT_FAULT_THRESHOLD,
+) -> pd.DataFrame:
+    """Emit a detection event for every (meter, window) that flipped to suspect.
+
+    Compares the current windowed result against the previous snapshot (the
+    last ``gold_neutral_integrity_windows`` write). A row is emitted when a
+    meter is suspect now for a given window but was NOT suspect in the previous
+    snapshot for that same window -- i.e. a clean->suspect transition. When
+    there is no previous snapshot, every currently-suspect (meter, window) is a
+    fresh detection. This makes re-runs naturally idempotent: once the previous
+    snapshot already shows the meter suspect, no duplicate event is logged.
+    """
+    if current_windows.empty:
+        return pd.DataFrame(columns=list(FAULT_EVENT_COLUMNS))
+
+    prev_suspect: dict[tuple[str, int], float] = {}
+    if previous_windows is not None and not previous_windows.empty:
+        for _, row in previous_windows.iterrows():
+            if bool(row["is_suspect"]):
+                key = (str(row["meter_id"]), int(row["window_days"]))
+                prev_suspect[key] = float(row["fault_score"])
+
+    events: list[dict[str, object]] = []
+    for _, row in current_windows.iterrows():
+        if not bool(row["is_suspect"]):
+            continue
+        key = (str(row["meter_id"]), int(row["window_days"]))
+        if key in prev_suspect:
+            # Already flagged in the prior snapshot -- not a new flip.
+            continue
+        events.append(
+            {
+                "meter_id": str(row["meter_id"]),
+                "window_days": int(row["window_days"]),
+                "event_type": EVENT_SUSPECT_FLIP,
+                "fault_score": float(row["fault_score"]),
+                "r_squared": float(row["r_squared"]),
+                "slope": float(row["slope"]),
+                "previous_fault_score": None,
+            }
+        )
+    return pd.DataFrame(events, columns=list(FAULT_EVENT_COLUMNS))
