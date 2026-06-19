@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -134,6 +134,109 @@ def test_num_meters_and_acceleration_are_config() -> None:
     assert len(Topology.build(big).meters) == 37
 
 
+def test_topology_ids_are_globally_unique() -> None:
+    """Each topology id encodes its GLOBAL index, so distinct-id counts equal the
+    running fan-out product -- not a small local index that repeats across the
+    hierarchy (the 192-transformer / 6-feeder collapse on the old code).
+
+    Uses a compact fan-out (3*2*2*5 = 60 transformers) with enough meters that
+    every transformer is populated, then asserts the distinct counts at every
+    level match the products and that each transformer belongs to exactly one
+    (region, substation, feeder) path (true global uniqueness, no aliasing).
+    """
+    cfg = GeneratorConfig(
+        num_meters=6000,  # 100 meters/transformer at this fan-out
+        seed=5,
+        num_regions=3,
+        substations_per_region=2,
+        feeders_per_substation=2,
+        transformers_per_feeder=5,
+    )
+    meters = Topology.build(cfg).meters
+
+    n_transformers = (
+        cfg.num_regions
+        * cfg.substations_per_region
+        * (cfg.feeders_per_substation * cfg.transformers_per_feeder)
+    )
+    n_feeders = cfg.num_regions * cfg.substations_per_region * cfg.feeders_per_substation
+    n_substations = cfg.num_regions * cfg.substations_per_region
+
+    assert len({m.transformer_id for m in meters}) == n_transformers == 60
+    assert len({m.feeder_id for m in meters}) == n_feeders == 12
+    assert len({m.substation_id for m in meters}) == n_substations == 6
+    assert len({m.region_id for m in meters}) == cfg.num_regions == 3
+
+    # Global uniqueness in the strong sense: a transformer_id never appears under
+    # two different feeders (and a feeder never under two substations, etc.).
+    tx_to_path: dict[str, tuple[str, str, str]] = {}
+    for m in meters:
+        path = (m.region_id, m.substation_id, m.feeder_id)
+        assert tx_to_path.setdefault(m.transformer_id, path) == path
+
+    # Emitted id VALUES still satisfy the unchanged schema id patterns.
+    for m in meters[:200]:
+        assert m.region_id.startswith("R") and len(m.region_id) == 3
+        assert m.substation_id.startswith("SS-")
+        assert m.feeder_id.startswith("FDR-")
+        assert m.transformer_id.startswith("TX-")
+
+
+def test_full_scale_fan_out_targets_8000_transformers() -> None:
+    """The full-scale defaults give 8000 transformers at ~125 meters each -- the
+    ~8000-transformer / 50-200-meters spec target. Cheap arithmetic check (no 1M
+    build): asserts the configured fan-out product and the resulting ratio."""
+    cfg = GeneratorConfig()  # full-scale defaults: 1M meters
+    total_transformers = (
+        cfg.num_regions
+        * cfg.substations_per_region
+        * cfg.feeders_per_substation
+        * cfg.transformers_per_feeder
+    )
+    assert total_transformers == 8000
+    meters_per_transformer = cfg.num_meters / total_transformers
+    assert meters_per_transformer == 125
+    assert 50 <= meters_per_transformer <= 200
+
+
+def test_meters_per_transformer_in_target_band() -> None:
+    """Round-robin assignment keeps every transformer in the 50-200 band. Uses a
+    fan-out (2*2*2*16 = 128) and meter count (16000) chosen to mirror the 1M /
+    8000 = 125 ratio without paying for a 1M build."""
+    cfg = GeneratorConfig(
+        num_meters=16_000,
+        seed=9,
+        num_regions=2,
+        substations_per_region=2,
+        feeders_per_substation=2,
+        transformers_per_feeder=16,
+    )
+    meters = Topology.build(cfg).meters
+    per_tx = Counter(m.transformer_id for m in meters)
+    assert len(per_tx) == 128  # all transformers populated
+    assert all(50 <= c <= 200 for c in per_tx.values())
+    # Balanced: round-robin spreads to floor/ceil(num_meters / n_transformers).
+    assert max(per_tx.values()) - min(per_tx.values()) <= 1
+
+
+def test_topology_build_is_bounded_and_linear() -> None:
+    """Transformer set is bounded by the fan-out product, independent of
+    num_meters (the O(n)-with-bounded-transformers property): doubling the meter
+    count does not grow the transformer dict, and the meters list is exactly n."""
+    fan_out = dict(
+        num_regions=2,
+        substations_per_region=2,
+        feeders_per_substation=2,
+        transformers_per_feeder=2,
+    )  # 16 transformers total
+    small = Topology.build(GeneratorConfig(num_meters=2_000, seed=3, **fan_out))
+    large = Topology.build(GeneratorConfig(num_meters=4_000, seed=3, **fan_out))
+    assert len(small.meters) == 2_000
+    assert len(large.meters) == 4_000
+    # Transformer count is capped at the fan-out product regardless of fleet size.
+    assert len(small.transformers) == len(large.transformers) == 16
+
+
 def test_interval_seconds_cli_arg_wires_into_config() -> None:
     """--interval-seconds flows into GeneratorConfig.interval_seconds and is the
     interval stamped on emitted messages (full-scale run uses 300 s / 5-min)."""
@@ -205,12 +308,21 @@ def test_same_transformer_voltages_more_correlated_than_different() -> None:
     # default magnitude so the correlated component dominates per-meter noise.
     # interval_seconds pinned to 15-min so 96 intervals == 24h (the window the
     # correlation thresholds below are tuned against).
+    # Small explicit fan-out (2*2*2*4 = 32 transformers) so the 1500-meter fleet
+    # packs ~47 meters onto each transformer. The default full-scale fan-out
+    # (8000 transformers) would give this small test fleet ~1 meter each, leaving
+    # no co-located pairs to correlate. This test is about the common-mode signal,
+    # not scale, so a compact topology is what we want here.
     config = GeneratorConfig(
         num_meters=1500,
         seed=11,
         interval_seconds=900,
         transformer_common_mode_v=3.0,
         ev_burst_probability=0.0,  # keep load noise low so the test is about voltage
+        num_regions=2,
+        substations_per_region=2,
+        feeders_per_substation=2,
+        transformers_per_feeder=4,
     )
     by_tx = _collect_phase0_voltage_series(config, num_intervals=96)
 
@@ -256,6 +368,13 @@ def test_common_mode_disabled_is_deterministic_and_uncorrelated() -> None:
         interval_seconds=900,  # 15-min canonical so 96 intervals == 24h
         transformer_common_mode_v=0.0,
         ev_burst_probability=0.0,
+        # Compact fan-out (2*2*2*4 = 32 transformers) so the 800-meter fleet has
+        # co-located meters to compare (the default 8000-transformer scale would
+        # give ~1 meter per transformer). See the prior test for rationale.
+        num_regions=2,
+        substations_per_region=2,
+        feeders_per_substation=2,
+        transformers_per_feeder=4,
     )
     a = [m["measurements"]["voltage_v"] for m in iter_messages(config, max_messages=800)]  # type: ignore[index]
     b = [m["measurements"]["voltage_v"] for m in iter_messages(config, max_messages=800)]  # type: ignore[index]

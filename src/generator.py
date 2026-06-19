@@ -89,11 +89,23 @@ class GeneratorConfig:
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     seed: int = 42
 
-    # Topology fan-out (region -> substation -> feeder -> transformer).
+    # Topology fan-out (region -> substation -> feeder -> transformer). The
+    # product is the total (globally-unique) transformer count; at the 1M-meter
+    # full scale 8 x 5 x 10 x 20 = 8,000 transformers gives ~125 meters per
+    # transformer (1M / 8000), squarely inside the 50-200 meters/transformer
+    # target. All four counts are config fields, overridable per run.
+    #
+    # Each level's *global* index is what gets stamped into the id (see
+    # Topology.build), so count(distinct id) at each level equals the running
+    # product of the fan-out (8 regions, 40 substations, 400 feeders, 8000
+    # transformers) -- not a small local index that repeats across the tree.
+    # The chosen counts keep every global index inside the schema's id-pattern
+    # widths (region R\d{2} <=99, substation/feeder \d{3} <=999, transformer
+    # \d{4} <=9999), so the message schema (src/schema.py) is unchanged.
     num_regions: int = 8
-    substations_per_region: int = 4
-    feeders_per_substation: int = 6
-    transformers_per_feeder: int = 12
+    substations_per_region: int = 5
+    feeders_per_substation: int = 10
+    transformers_per_feeder: int = 20
 
     # Prevalence of seeded signals (fractions of the fleet / of intervals).
     neutral_fault_rate: float = 0.02  # meters carrying a neutral-integrity fault
@@ -243,7 +255,9 @@ class Topology:
     in both time and memory -- a single pass appends one ``MeterSpec`` per meter
     and transformer lookups/inserts are O(1) dict ops, with the transformer set
     bounded by the fan-out product (num_regions * substations * feeders *
-    transformers, 2304 by default), independent of num_meters. There is no
+    transformers, 8000 by default), independent of num_meters. At the 1M-meter
+    full scale the round-robin assignment fills all 8000 transformers evenly
+    (~125 meters each). There is no
     per-meter scan of the meter or transformer collections, so nothing is
     quadratic. The dominant cost at 1M is holding ~1M frozen ``MeterSpec``
     objects resident on the driver (order ~hundreds of MB) -- which is why the
@@ -264,25 +278,34 @@ class Topology:
         device_choices = _weighted_device_assignment(config.num_meters, rng)
         meters: list[MeterSpec] = []
         transformers: dict[str, TransformerProfile] = {}
+        total_transformers = (
+            config.num_regions
+            * config.substations_per_region
+            * config.feeders_per_substation
+            * config.transformers_per_feeder
+        )
         for idx in range(config.num_meters):
             device_type = device_choices[idx]
-            region = idx % config.num_regions
-            substation = (idx // config.num_regions) % config.substations_per_region
-            feeder = (
-                idx // (config.num_regions * config.substations_per_region)
-            ) % config.feeders_per_substation
-            # Spread meters across transformers within the chain for realistic
-            # fan-out (many meters share a transformer).
-            transformer_local = idx % config.transformers_per_feeder
-            transformer_global = (
-                region
-                * config.substations_per_region
-                * config.feeders_per_substation
-                * config.transformers_per_feeder
-                + substation * config.feeders_per_substation * config.transformers_per_feeder
-                + feeder * config.transformers_per_feeder
-                + transformer_local
-            )
+            # Assign each meter to a transformer by round-robin over the full
+            # (globally-unique) transformer set. With num_meters >= total
+            # transformers every transformer is used and each carries either
+            # floor or ceil(num_meters / total_transformers) meters -- a tight,
+            # balanced fan-out (~125 meters/transformer at 1M => all in 50-200).
+            # This replaces the previous scheme, which derived region/substation/
+            # feeder/transformer each as a *separate* modulo of idx: those moduli
+            # were coupled through idx, so the realized (region, sub, feeder,
+            # transformer) tuple was periodic with period lcm(...) and the fleet
+            # collapsed to 192 transformers / 6 feeders regardless of the fan-out.
+            transformer_global = idx % total_transformers
+
+            # Decompose the global transformer index into the hierarchy. Every
+            # level uses its *global* index so the emitted id is globally unique:
+            # count(distinct id) at each level == the running fan-out product
+            # (8 regions, 40 substations, 400 feeders, 8000 transformers).
+            feeder_global = transformer_global // config.transformers_per_feeder
+            substation_global = feeder_global // config.feeders_per_substation
+            region = substation_global // config.substations_per_region
+
             num_phases = PHASE_COUNT[device_type]
             base_load = _base_load_for(device_type, rng)
             has_fault = rng.random() < config.neutral_fault_rate
@@ -297,8 +320,8 @@ class Topology:
                     device_type=device_type,
                     firmware=rng.choice(FIRMWARE_POOL),
                     region_id=f"R{region:02d}",
-                    substation_id=f"SS-{substation:03d}",
-                    feeder_id=f"FDR-{feeder:03d}",
+                    substation_id=f"SS-{substation_global:03d}",
+                    feeder_id=f"FDR-{feeder_global:03d}",
                     transformer_id=transformer_id,
                     num_phases=num_phases,
                     base_load_w=base_load,
