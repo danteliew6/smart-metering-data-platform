@@ -61,6 +61,13 @@ resources:
             node_type_id: "m5d.xlarge"
             # Fixed-size cluster: never autoscale a streaming workload.
             num_workers: 4
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: bronze
@@ -104,6 +111,13 @@ resources:
             driver_node_type_id: "r5d.2xlarge"
             node_type_id: "m5d.large"
             num_workers: 1
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: bronze
