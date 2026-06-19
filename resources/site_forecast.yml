@@ -51,6 +51,13 @@ resources:
             # cleanly across workers at fleet scale. Same shape as the heavy
             # medallion ML tasks (custom_tags differ per use_case).
             node_type_id: "r5d.2xlarge"
+            # Keep the DRIVER on-demand (first_on_demand: 1) so a reclaimed spot
+            # instance can't kill a long ML run mid-flight; workers stay
+            # SPOT_WITH_FALLBACK for cost. (Other job clusters were dying when AWS
+            # reclaimed a spot driver.)
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             autoscale:
               min_workers: 2
               max_workers: 8
