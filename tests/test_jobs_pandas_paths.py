@@ -96,3 +96,37 @@ def test_map_topology_by_feeder_empty() -> None:
 
     out = map_topology_by_feeder(pd.DataFrame(columns=["meter_id", "feeder_id"]))
     assert out.empty
+
+
+def test_per_feeder_partition_matches_whole_frame() -> None:
+    # The Gold job distributes the topology mapping with
+    # `groupBy("feeder_id").applyInPandas(_map_one_feeder)`, where each executor
+    # task runs `map_topology_by_feeder` over ONE feeder's rows. That refactor is
+    # only correct if applying the helper per feeder-partition and concatenating
+    # is identical to applying it once over the whole fleet (the old driver-side
+    # path). This asserts exactly that equivalence -- the Spark-free proof that
+    # the distributed version preserves rows, values, and schema.
+    import pandas as pd
+
+    rows = shared_transformer_intervals(
+        "TX-0001", ["MTR-A1", "MTR-A2"], seed=1
+    ) + shared_transformer_intervals("TX-0100", ["MTR-B1", "MTR-B2"], seed=44)
+    df = to_frame(rows)
+    df.loc[df["meter_id"].isin(["MTR-A1", "MTR-A2"]), "feeder_id"] = "FDR-001"
+    df.loc[df["meter_id"].isin(["MTR-B1", "MTR-B2"]), "feeder_id"] = "FDR-002"
+
+    whole = map_topology_by_feeder(df, corr_threshold=0.7)
+
+    # Simulate the applyInPandas fan-out: one call per feeder group, concatenated.
+    per_feeder = pd.concat(
+        [map_topology_by_feeder(grp, corr_threshold=0.7) for _, grp in df.groupby("feeder_id")],
+        ignore_index=True,
+    )
+
+    assert list(per_feeder.columns) == list(GOLD_GRID_TOPOLOGY_COLUMNS)
+    # Order-independent comparison: applyInPandas does not guarantee group order.
+    sort_keys = ["feeder_id", "meter_id"]
+    pd.testing.assert_frame_equal(
+        per_feeder.sort_values(sort_keys).reset_index(drop=True),
+        whole.sort_values(sort_keys).reset_index(drop=True),
+    )
