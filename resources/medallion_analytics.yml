@@ -50,6 +50,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: silver
@@ -81,6 +88,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: gold
@@ -106,6 +120,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: gold
@@ -129,6 +150,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: gold
@@ -152,6 +180,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: gold
@@ -186,6 +221,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: ml
@@ -220,6 +262,13 @@ resources:
             autoscale:
               min_workers: 2
               max_workers: 8
+            # Reliability: pin the DRIVER to an on-demand instance so cloud
+            # spot-reclamation of the driver can no longer kill the run.
+            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
+            # the remaining workers stay spot-with-fallback (cost-efficient).
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
             custom_tags:
               project: smart-metering
               layer: ml
