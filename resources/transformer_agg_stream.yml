@@ -1,0 +1,72 @@
+# Asset Bundle fragment for the CONTINUOUS Transformer Aggregation stream.
+#
+# This is a STANDALONE, forever-running Structured Streaming job
+# (analytics/jobs/transformer_agg_stream.py): readStream.table(silver_interval) ->
+# foreachBatch that floors event_ts to 5 minutes and reuses the batch
+# aggregation (analytics.core.transformer.aggregate_transformers, imported
+# READ-ONLY) per micro-batch, then MERGE-upserts (keep-last on
+# transformer_id + event_ts) into a NEW Gold table gold_transformer_agg_live,
+# checkpointed under the shared checkpoints volume.
+#
+# It is deliberately NOT part of the medallion_analytics Gold DAG nor the
+# e2e_pipeline: because the stream never terminates it could never satisfy a
+# depends_on edge, so wiring it in would deadlock dependent tasks. It runs
+# alongside the bronze_ingest and streaming_silver streams as a third always-on
+# job. The batch gold_transformer_load task (use_case 'transformer_aggregation')
+# is left untouched, so the existing one-shot roll-up keeps working; this job
+# writes a SEPARATE live table at 5-minute grain.
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): runs on its own
+# task-scoped new_cluster carrying custom_tags. Continuous transformer
+# aggregation is its own first-class use_case ('transformer_aggregation_live'),
+# DISTINCT from the batch 'transformer_aggregation', so its continuous DBU cost
+# is attributable separately. Fixed-size cluster -- a streaming workload is
+# never autoscaled.
+resources:
+  jobs:
+    smart_metering_transformer_agg_stream:
+      name: "[${bundle.target}] smart-metering continuous transformer aggregation (5-min)"
+      # Coarse job-level fallback tag (cluster-level tags carry the detail).
+      tags:
+        project: smart-metering
+      tasks:
+        - task_key: stream_transformer_agg
+          new_cluster:
+            # UC access mode: dedicated single-user so this cluster has Unity Catalog
+            # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Memory-optimized r5d type (NVMe-backed local disk for shuffle/spill),
+            # matching the streaming_silver sizing: each micro-batch pulls a Silver
+            # slice to pandas, rolls it up per (transformer, 5-min), and MERGEs into
+            # a growing Gold table. Fixed worker count.
+            node_type_id: "r5d.2xlarge"
+            # On-demand DRIVER protection for an always-on stream: a spot driver
+            # reclaimed by AWS kills the whole query (root-caused as the crash on
+            # the other always-on jobs). first_on_demand: 1 pins the driver to an
+            # on-demand instance while workers may still use spot with fallback.
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            # Fixed-size cluster: never autoscale a streaming workload.
+            num_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: transformer_aggregation_live
+              component: transformer_agg_stream
+          # notebook_task: the notebook reads its widgets, adds the bundle-synced
+          # files root to sys.path, and calls
+          # analytics.jobs.transformer_agg_stream.main() -- so the `analytics`
+          # package is imported straight from the synced workspace files (no
+          # project wheel), and any exception surfaces in the notebook cell. The
+          # CLI flags map 1:1 onto base_parameters, which the notebook reads via
+          # dbutils.widgets and reassembles into the module's argv.
+          notebook_task:
+            notebook_path: ../notebooks/transformer_agg_stream.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+              gold_table: "${var.catalog}.${var.schema}.gold_transformer_agg_live"
+              checkpoint_path: "/Volumes/${var.catalog}/${var.schema}/checkpoints/transformer_agg_live_stream"
+              trigger: "5 minutes"
