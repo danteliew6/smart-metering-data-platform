@@ -1,0 +1,78 @@
+# Asset Bundle fragment for the Transformer Forecast Aggregation use case.
+#
+# Daily BATCH job: aggregate the per-meter SITE forecasts (gold_site_forecast,
+# produced by the site_forecast job) up to the TRANSFORMER level, keeping the
+# native 5-MINUTE / 288-step horizon, and write gold_transformer_forecast_agg.
+# The roll-up is DISTRIBUTED (join to the meter->transformer dim, then
+# groupBy(transformer_id, forecast_ts, horizon_step).agg(sum ...), see
+# analytics/jobs/transformer_forecast_agg.py) so it scales to 1M meters x 288
+# steps without ever collecting the forecast set to the driver.
+#
+# COMPUTE: a distributed Spark aggregation over a large Gold table, so it runs on
+# a CLASSIC task-scoped new_cluster (NOT serverless) -- same rationale as
+# site_forecast / train_ev_pv: classic task-scoped clusters each carry their own
+# custom_tags, which is what makes PER-USE_CASE cost attribution work
+# (system.billing.usage.custom_tags) at full fidelity. SINGLE_USER access mode so
+# the cluster has Unity Catalog enabled (UC tables) and full Python support.
+#
+# LIBRARIES: none. The job uses only the Spark DataFrame API (join + groupBy +
+# sum), which ships with DBR 15.4 -- so no PyPI cluster libraries are attached.
+#
+# COST ATTRIBUTION (see ../cost_attribution/README.md): the cluster carries the
+# full {project, layer, use_case, component} tag taxonomy so this use case's DBUs
+# are attributable per use_case via system.billing.usage.custom_tags. use_case is
+# the canonical key `transformer_forecast_agg` -- this is the whole point: measure
+# cost per use case.
+resources:
+  jobs:
+    smart_metering_transformer_forecast_agg:
+      name: "[${bundle.target}] smart-metering transformer forecast aggregation (5-min)"
+      # Coarse job-level fallback tag (the cluster-level custom_tags carry the
+      # full per-use_case detail).
+      tags:
+        project: smart-metering
+      # 05:10 every day, server timezone (after the 04:40 site_forecast job has
+      # produced gold_site_forecast). PAUSED so it never auto-runs until the user
+      # explicitly enables the schedule.
+      schedule:
+        quartz_cron_expression: "0 10 5 * * ?"
+        timezone_id: "UTC"
+        pause_status: PAUSED
+      tasks:
+        - task_key: transformer_forecast_agg
+          new_cluster:
+            # Dedicated single-user so this cluster has Unity Catalog enabled (UC
+            # tables) and full Python support.
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Memory-optimized r5d (NVMe local disk for shuffle/spill), autoscaling
+            # 2->8 with load -- the join + groupBy aggregation shuffles cleanly
+            # across workers at fleet scale. Same shape as the heavy site_forecast
+            # / medallion ML tasks (custom_tags differ per use_case).
+            node_type_id: "r5d.2xlarge"
+            # Keep the DRIVER on-demand (first_on_demand: 1) so a reclaimed spot
+            # instance can't kill a long aggregation mid-flight; workers stay
+            # SPOT_WITH_FALLBACK for cost. (Other job clusters were dying when AWS
+            # reclaimed a spot driver.)
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: transformer_forecast_agg
+              component: transformer_forecast_agg
+          # notebook_task: the notebook reads its widgets, adds the bundle-synced
+          # files root to sys.path, and calls
+          # analytics.jobs.transformer_forecast_agg.main() -- so the `analytics`
+          # package is imported straight from the synced workspace files (no project
+          # wheel) and any exception surfaces in the notebook cell.
+          notebook_task:
+            notebook_path: ../notebooks/transformer_forecast_agg.py
+            base_parameters:
+              site_forecast_table: "${var.catalog}.${var.schema}.gold_site_forecast"
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
