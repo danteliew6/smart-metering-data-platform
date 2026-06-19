@@ -1,0 +1,370 @@
+# Asset Bundle fragment for the SHOWCASE end-to-end (E2E) batch pipeline.
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# WHY THIS EXISTS
+# ─────────────────────────────────────────────────────────────────────────────
+# The platform's four standalone jobs (generator_ingest, streaming_silver,
+# medallion_analytics, cost_snapshot) each do one thing well, and TWO of them
+# (the continuous bronze Auto Loader stream in generator_ingest + the continuous
+# streaming_silver upsert) are deliberately ALWAYS-ON for the LIVE streaming
+# demo. There was no single artifact that runs the whole medallion flow, in the
+# correct order, as one dependency-wired DAG a user can trigger and narrate as
+# one cohesive E2E story.
+#
+# This job is that artifact. It does NOT replace and does NOT modify any of the
+# four existing jobs — it is a NEW orchestrator that REUSES the exact same
+# scripts/notebooks (single source of truth) wired into one end-to-end DAG. The
+# continuous streaming jobs are untouched and keep running for the live demo;
+# this is the batch/showcase path.
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# APPROACH: (B) CONSOLIDATED DAG  (+ one run_job_task for the serverless tail)
+# ─────────────────────────────────────────────────────────────────────────────
+# We chose approach (B) — one job whose tasks call the SAME python_file /
+# notebook_path entrypoints as the standalone jobs, chained by a single
+# end-to-end depends_on DAG — over approach (A) (a run_job_task orchestrator that
+# triggers the existing jobs in order), for three reasons:
+#
+#   1. ONE VISUAL DAG. The goal is a flow a user can trigger and SHOW as one
+#      cohesive DAG. (B) renders every stage as a node in a single Jobs DAG;
+#      (A) renders opaque "run job X" boxes whose internal stages are hidden.
+#
+#   2. CLEAN STAGE ORDERING WITHOUT MUTATING THE STREAMING JOBS. The bounded
+#      batch path needs generate → (then) bronze drain → (then) silver drain.
+#      But generator_ingest runs generate_stream and the CONTINUOUS bronze_ingest
+#      in PARALLEL with no edge between them (correct for the live demo, wrong for
+#      a bounded drain). Approach (A) would force us to restructure that job
+#      (add depends_on + expose --trigger as a job parameter to override the
+#      continuous "30 seconds" to "availableNow"), i.e. edit the very jobs we are
+#      told to keep untouched. (B) leaves all four jobs byte-for-byte unchanged.
+#
+#   3. NO LOGIC DUPLICATION. (B) adds only task DEFINITIONS here; the actual code
+#      (../src/generator.py, ../src/ingest_bronze.py, ../notebooks/*.py) is the
+#      same single source of truth the standalone jobs use.
+#
+# THE ONE EXCEPTION — the cost_snapshot tail uses a run_job_task (a touch of
+# approach A). cost_snapshot is SERVERLESS, and per cost_attribution/README.md +
+# resources/cost_snapshot.yml, serverless job usage exposes NO per-task identity:
+# only JOB-LEVEL tags propagate into system.billing.usage.custom_tags, and a
+# serverless task buried inside this multi-task job would be attributed to THIS
+# job's tags, destroying its `_cost_ops` per-use_case attribution. So instead of
+# duplicating cost_snapshot as a serverless task here, the final stage triggers
+# the existing single-task serverless smart_metering_cost_snapshot job via
+# run_job_task — which keeps its job-level-tag attribution fully intact. (The
+# classic tasks above have no such problem: classic clusters carry per-cluster
+# custom_tags, so each attributes per-use_case on its own.)
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# DAG ORDER (single end-to-end depends_on chain)
+# ─────────────────────────────────────────────────────────────────────────────
+#   generate                                  (bounded generator, terminates)
+#     └─> bronze_ingest   --trigger availableNow   (drains the landing volume, terminates)
+#           └─> silver_drain  --trigger availableNow (drains bronze_meter_raw -> silver_interval, terminates)
+#                 ├─> gold_neutral_integrity ─┐
+#                 ├─> gold_transformer_load   ├─ (4 Gold use-cases, run in parallel)
+#                 ├─> gold_ev_pv_detection    │
+#                 ├─> gold_grid_topology     ─┘
+#                 └─> train_ev_pv
+#                       └─> score_ev_pv
+#   cost_snapshot (run_job_task)  depends_on: the 4 Gold leaves + score_ev_pv
+#
+# WHY NO build_silver TASK. The standalone medallion job starts with a BATCH
+# build_silver (bronze -> silver_interval + silver_meter_dim). Here the bounded
+# `silver_drain` stage (silver_stream.py --trigger availableNow) already drains
+# ALL of bronze into silver_interval using the IDENTICAL build_silver parse/
+# clean/dedup logic (silver_stream imports analytics.jobs.silver_interval.
+# build_silver), so silver_interval is byte-equivalent. The only output
+# build_silver adds is silver_meter_dim — and NO Gold/ML task reads it (verified:
+# grep of analytics/jobs/gold_*.py + score/train shows only silver_interval is
+# consumed). Adding build_silver after the stream would just OVERWRITE the
+# stream's output, defeating the point of showcasing streaming-as-a-terminating-
+# DAG-stage. So the bounded silver stream IS the silver stage. This is the flow
+# specified for the E2E batch path.
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# COMPUTE POLICY (preserved exactly from the standalone jobs)
+# ─────────────────────────────────────────────────────────────────────────────
+#   * generate / bronze_ingest / silver_drain / 4 Gold / train / score → CLASSIC
+#     task-scoped new_clusters with the SAME sizing as their standalone twins.
+#   * cost_snapshot → SERVERLESS, via run_job_task into the existing serverless
+#     single-task job (so it never lands on classic compute here).
+#
+# COST ATTRIBUTION (preserved exactly): every classic task carries its OWN
+# custom_tags{project, layer, use_case, component} on its new_cluster, identical
+# to the standalone task it mirrors, so system.billing.usage.custom_tags slices
+# per use_case at full fidelity — the E2E run's DBUs land in the SAME use_case
+# buckets as the standalone jobs (desired: a Gold use-case's cost is its cost
+# regardless of which job ran it). The generator stays use_case `_generator`
+# (excluded from real-cost extrapolation); the silver drain carries `_silver_etl`
+# (the batch silver-build role it plays here — kept distinct from the continuous
+# `streaming_silver` use_case so showcase-batch DBUs never pollute the live
+# stream's attribution); cost_snapshot keeps its own `_cost_ops` job-level tags.
+resources:
+  jobs:
+    smart_metering_e2e_pipeline:
+      name: "[${bundle.target}] smart-metering E2E showcase pipeline"
+      # Coarse job-level fallback tag (per-task cluster custom_tags carry the detail).
+      tags:
+        project: smart-metering
+      # SCHEDULE: daily at 04:00 server time (UTC), ahead of the standalone
+      # cost_snapshot's 06:17 daily slot. CRITICAL: PAUSED by default so deploying
+      # this bundle NEVER auto-triggers DBU spend — the user unpauses it manually
+      # for the showcase, then re-pauses. Quartz cron: sec min hour day-of-month
+      # month day-of-week (? = no specific day-of-week).
+      schedule:
+        quartz_cron_expression: "0 0 4 * * ?"
+        timezone_id: "UTC"
+        pause_status: PAUSED
+      tasks:
+        # ── Stage 1: bounded synthetic generator (terminates) ──────────────────
+        # Same script + params + cluster as generator_ingest.generate_stream:
+        # 1M meters on a 5-min cadence, bounded to 12 intervals (~1 simulated hour
+        # / ~12M rows) so the stage TERMINATES instead of running forever.
+        - task_key: generate
+          spark_python_task:
+            python_file: ../src/generator.py
+            parameters:
+              - "--num-meters"
+              - "1000000"
+              - "--interval-seconds"
+              - "300"
+              - "--time-acceleration"
+              - "900"
+              - "stream"
+              - "--output-dir"
+              - "${var.landing_path}"
+              - "--max-intervals"
+              - "12"
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Driver-bound generator loop: memory-optimized driver to hold the 1M
+            # MeterSpec fleet; executors idle. Mirrors generator_ingest.
+            driver_node_type_id: "r5d.2xlarge"
+            node_type_id: "m5d.large"
+            num_workers: 1
+            custom_tags:
+              project: smart-metering
+              layer: bronze
+              use_case: _generator
+              component: generate_stream
+
+        # ── Stage 2: Bronze Auto Loader drain (availableNow, terminates) ───────
+        # Same ingest_bronze.py as generator_ingest.bronze_ingest, but with
+        # --trigger availableNow (instead of the continuous "30 seconds"): it
+        # processes ALL files currently in the landing volume, then TERMINATES —
+        # turning the continuous stream into a bounded DAG stage.
+        - task_key: bronze_ingest
+          depends_on:
+            - task_key: generate
+          spark_python_task:
+            python_file: ../src/ingest_bronze.py
+            parameters:
+              - "--source-path"
+              - "${var.landing_path}"
+              - "--checkpoint-path"
+              - "${var.checkpoint_path}"
+              - "--target-table"
+              - "${var.catalog}.${var.schema}.bronze_meter_raw"
+              - "--trigger"
+              - "availableNow"
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Same sizing as the continuous bronze_ingest: 4 x m5d.xlarge for Auto
+            # Loader parallelism + micro-batch memory headroom.
+            node_type_id: "m5d.xlarge"
+            num_workers: 4
+            custom_tags:
+              project: smart-metering
+              layer: bronze
+              use_case: realtime_ingestion
+              component: bronze_ingest
+
+        # ── Stage 3: Silver drain (availableNow, terminates) ───────────────────
+        # Same silver_stream.py notebook as streaming_silver.stream_silver, but
+        # trigger=availableNow: it drains the whole bronze_meter_raw into
+        # silver_interval (same MERGE/keep-last dedup as build_silver) then
+        # TERMINATES. This stage plays the batch silver-build role for the E2E
+        # path (replacing build_silver — see header note).
+        - task_key: silver_drain
+          depends_on:
+            - task_key: bronze_ingest
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Same sizing as streaming_silver: memory-optimized r5d.2xlarge x8
+            # (NVMe shuffle/spill) for the tens-of-millions-row MERGE.
+            node_type_id: "r5d.2xlarge"
+            num_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: silver
+              # `_silver_etl` (batch silver-build role), NOT `streaming_silver`,
+              # so showcase-batch DBUs stay separate from the live stream's
+              # attribution.
+              use_case: _silver_etl
+              component: silver_drain
+          notebook_task:
+            notebook_path: ../notebooks/silver_stream.py
+            base_parameters:
+              bronze_table: "${var.catalog}.${var.schema}.bronze_meter_raw"
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+              checkpoint_path: "${var.silver_checkpoint_path}"
+              trigger: "availableNow"
+
+        # ── Stage 4: the four Gold use-cases (fan out, run in parallel) ────────
+        # Identical notebooks + clusters + tags as medallion_analytics' Gold tasks.
+        - task_key: gold_neutral_integrity
+          depends_on:
+            - task_key: silver_drain
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: neutral_integrity
+              component: gold_neutral_integrity
+          notebook_task:
+            notebook_path: ../notebooks/gold_neutral_integrity.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        - task_key: gold_transformer_load
+          depends_on:
+            - task_key: silver_drain
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: transformer_aggregation
+              component: gold_transformer_load
+          notebook_task:
+            notebook_path: ../notebooks/gold_transformer_load.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        - task_key: gold_ev_pv_detection
+          depends_on:
+            - task_key: silver_drain
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: ev_pv_detection
+              component: gold_ev_pv_detection
+          notebook_task:
+            notebook_path: ../notebooks/gold_ev_pv_detection.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        - task_key: gold_grid_topology
+          depends_on:
+            - task_key: silver_drain
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: gold
+              use_case: grid_topology_mapping
+              component: gold_grid_topology
+          notebook_task:
+            notebook_path: ../notebooks/gold_grid_topology.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        # ── Stage 5: ML train -> score (same as medallion_analytics) ───────────
+        - task_key: train_ev_pv
+          depends_on:
+            - task_key: silver_drain
+          libraries:
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: ml
+              use_case: ev_pv_detection
+              component: train_ev_pv
+          notebook_task:
+            notebook_path: ../notebooks/train_ev_pv.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        - task_key: score_ev_pv
+          depends_on:
+            - task_key: train_ev_pv
+          libraries:
+            - pypi:
+                package: "scikit-learn>=1.3"
+            - pypi:
+                package: "mlflow>=2.11"
+          new_cluster:
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            node_type_id: "r5d.2xlarge"
+            autoscale:
+              min_workers: 2
+              max_workers: 8
+            custom_tags:
+              project: smart-metering
+              layer: ml
+              use_case: ev_pv_detection
+              component: score_ev_pv
+          notebook_task:
+            notebook_path: ../notebooks/score_ev_pv.py
+            base_parameters:
+              silver_table: "${var.catalog}.${var.schema}.silver_interval"
+
+        # ── Stage 6: cost snapshot (serverless, via run_job_task) ──────────────
+        # Final stage triggers the EXISTING single-task serverless cost_snapshot
+        # job so its `_cost_ops` job-level-tag attribution stays intact (see
+        # header). Depends on every analytics leaf so it closes the DAG last.
+        - task_key: cost_snapshot
+          depends_on:
+            - task_key: gold_neutral_integrity
+            - task_key: gold_transformer_load
+            - task_key: gold_ev_pv_detection
+            - task_key: gold_grid_topology
+            - task_key: score_ev_pv
+          run_job_task:
+            job_id: ${resources.jobs.smart_metering_cost_snapshot.id}
