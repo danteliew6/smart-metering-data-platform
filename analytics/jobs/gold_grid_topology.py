@@ -68,17 +68,74 @@ def map_topology_by_feeder(
     return pd.concat(parts, ignore_index=True)[cols]
 
 
+def _gold_topology_spark_schema():  # type: ignore[no-untyped-def]
+    """Spark schema for the Gold table, matching :data:`GOLD_GRID_TOPOLOGY_COLUMNS`.
+
+    Pinned explicitly (rather than inferred from a driver-collected pandas frame)
+    because ``applyInPandas`` requires the output schema up front. The types
+    mirror exactly what ``spark.createDataFrame`` previously inferred from the
+    pandas result -- str->string, int64->long (``cluster_size``),
+    float64->double (``cluster_purity``), bool->boolean -- so the written table
+    schema is byte-for-byte unchanged.
+    """
+    from pyspark.sql.types import (
+        BooleanType,
+        DoubleType,
+        LongType,
+        StringType,
+        StructField,
+        StructType,
+    )
+
+    return StructType(
+        [
+            StructField("meter_id", StringType(), True),
+            StructField("feeder_id", StringType(), True),
+            StructField("declared_transformer_id", StringType(), True),
+            StructField("inferred_cluster_id", StringType(), True),
+            StructField("cluster_size", LongType(), True),
+            StructField("dominant_transformer_id", StringType(), True),
+            StructField("cluster_purity", DoubleType(), True),
+            StructField("agrees_with_declared", BooleanType(), True),
+        ]
+    )
+
+
 def run(
     silver_table: str = _SILVER_INTERVAL,
     *,
     corr_threshold: float | None = None,
 ) -> None:
+    from analytics.core.topology import DEFAULT_CORR_THRESHOLD
     from analytics.jobs._common import get_or_create_spark, overwrite_table
 
+    if corr_threshold is None:
+        corr_threshold = DEFAULT_CORR_THRESHOLD
+
     spark = get_or_create_spark("gold_grid_topology")
-    pdf = spark.table(silver_table).select(*_NEEDED_COLUMNS).toPandas()
-    gold = map_topology_by_feeder(pdf, corr_threshold=corr_threshold)
-    overwrite_table(spark.createDataFrame(gold), _GOLD_GRID_TOPOLOGY)
+
+    # Distribute the per-feeder clustering across the cluster instead of
+    # collecting the whole fleet to the driver. Each feeder's rows are handed to
+    # one executor task as a pandas frame and run through the SAME pure-pandas
+    # per-feeder logic (`map_topology_by_feeder`), so semantics and output schema
+    # are identical to the old driver-side path -- but the driver never
+    # materialises all 1M meters (the previous `.toPandas()` + driver-side
+    # pivot/correlation/concat is what exhausted the driver heap at full scale).
+    #
+    # Partitioning by feeder_id is the algorithm's natural unit: transformer
+    # membership is only resolved among meters on the same feeder and the
+    # pairwise correlation is O(n^2), so each task's frame stays small/tractable.
+    def _map_one_feeder(pdf):  # type: ignore[no-untyped-def]
+        # Runs on an executor; one feeder per call. Re-use the tested fan-out
+        # helper (a single-group groupby here) so the namespacing of cluster ids
+        # and the exact column set are produced by one code path.
+        return map_topology_by_feeder(pdf, corr_threshold=corr_threshold)
+
+    silver = spark.table(silver_table).select(*_NEEDED_COLUMNS)
+    gold = silver.groupBy("feeder_id").applyInPandas(
+        _map_one_feeder, schema=_gold_topology_spark_schema()
+    )
+    overwrite_table(gold, _GOLD_GRID_TOPOLOGY)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
