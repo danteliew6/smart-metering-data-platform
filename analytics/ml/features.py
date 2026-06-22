@@ -12,7 +12,7 @@ supervised model more to separate on.
 
 The per-meter feature primitives (:func:`meter_features`, :func:`build_features`,
 :func:`lookback_window`) are pure numpy/pandas -- no Spark, no MLflow. The
-*distributed* helpers at the bottom (:func:`filter_recent_window`,
+*distributed* helpers at the bottom (:func:`select_recent_reads`,
 :func:`build_features_distributed`, :func:`feature_spark_schema`) add the Spark
 wiring the medallion jobs use to build features at fleet (~8B-row) scale without
 collecting the row-scaling Silver frame to the driver; they import ``pyspark``
@@ -62,13 +62,6 @@ TS_COLUMN: str = "event_ts"
 # YAML/widget change needed). Override per-call via build_features(..., lookback_reads=N),
 # or pass None / a non-positive value to disable windowing and use full history.
 LOOKBACK_READS: int = 576
-
-# Silver interval cadence (minutes). The fleet emits one read per meter every
-# 5 minutes, so LOOKBACK_READS (576) reads == 48h. This translates the
-# read-count lookback into the TIME predicate that :func:`filter_recent_window`
-# pushes down to the Silver scan, bounding the read to ~LOOKBACK_READS reads/meter
-# (~576M rows at fleet scale) instead of the full ~8B-row history.
-LOOKBACK_INTERVAL_MINUTES: float = 5.0
 
 # Silver columns the feature builder consumes. TS_COLUMN is included so the read
 # pulls the event-time needed to order each meter's lookback window; it is used
@@ -219,61 +212,46 @@ def feature_matrix(features: pd.DataFrame) -> pd.DataFrame:
 # inside each so this module still imports cleanly off-cluster (tests, the app).
 
 
-def lookback_window_minutes(
-    lookback_reads: int | None = LOOKBACK_READS,
-    *,
-    interval_minutes: float = LOOKBACK_INTERVAL_MINUTES,
-) -> float:
-    """Minutes spanned by ``lookback_reads`` reads at the fleet cadence.
-
-    ``LOOKBACK_READS`` (576) * ``LOOKBACK_INTERVAL_MINUTES`` (5) == 2880 == 48h.
-    ``None`` falls back to :data:`LOOKBACK_READS`.
-    """
-    reads = LOOKBACK_READS if lookback_reads is None else lookback_reads
-    return float(reads) * float(interval_minutes)
-
-
-def filter_recent_window(
+def select_recent_reads(
     silver_interval,  # type: ignore[no-untyped-def]  # pyspark.sql.DataFrame
     *,
     lookback_reads: int | None = LOOKBACK_READS,
     ts_col: str = TS_COLUMN,
-    interval_minutes: float = LOOKBACK_INTERVAL_MINUTES,
 ):  # -> pyspark.sql.DataFrame
-    """Spark: restrict a Silver-interval DataFrame to the recent lookback window.
+    """Spark: keep EXACTLY each meter's most-recent ``lookback_reads`` reads.
 
-    Anchored to ``max(ts_col)`` IN THE DATA (not wall-clock now -- the Silver
-    window may be historical, matching the existing feature semantics), this keeps
-    rows at or after ``anchor - lookback_window_minutes`` and pushes that timestamp
-    predicate down to the Delta scan, so Spark reads only the recent window
-    (~``lookback_reads`` reads/meter == ~576M rows at fleet scale) instead of the
-    full ~8B-row history.
+    A distributed per-meter "last N reads" via a ``row_number`` window
+    (``partitionBy('meter_id').orderBy(ts_col desc)``, then keep rank
+    ``<= lookback_reads``), so EVERY meter contributes its OWN most-recent
+    ``lookback_reads`` reads regardless of global recency. This reproduces the
+    prior per-meter :func:`lookback_window` / :func:`build_features` semantics
+    EXACTLY, including the edge cases a global time-cutoff would break:
 
-    The window is a SUPERSET of each meter's last ``lookback_reads`` reads (sized
-    to exactly that many reads at the 5-min cadence, plus the inclusive boundary),
-    so the per-meter :func:`lookback_window` applied inside :func:`build_features`
-    then trims to EXACTLY the last ``lookback_reads`` reads -- the feature
-    definition is unchanged, only the heavy read is now bounded.
+    * a **sparse** meter with fewer than ``lookback_reads`` reads keeps all of them
+      (rank never exceeds its row count), rather than being thinned to whatever fell
+      inside a global window;
+    * a **stale** meter whose latest read predates the fleet-wide ``max(event_ts)``
+      by more than the lookback span still keeps its own last ``lookback_reads``
+      reads, rather than dropping out entirely.
 
-    ``lookback_reads`` ``None`` / non-positive disables the filter (full history);
-    an empty input (no ``max``) is returned unchanged. Computing ``max(ts)`` is a
-    single-scalar action (``first()`` of one aggregated Row) -- NOT a
-    row/meter-scaling driver collect.
+    Fully distributed -- no driver collect. Unlike a global ``event_ts`` cutoff this
+    cannot push a cheap predicate to the scan: it reads all of (the projected)
+    Silver and shuffles by ``meter_id`` to rank. Silver is deduped on
+    ``(meter_id, event_ts)`` so each meter's timestamps are unique and the rank is
+    deterministic (the same set :func:`lookback_window`'s ``sort_values(ts).tail(N)``
+    selects). ``lookback_reads`` ``None`` / non-positive disables the selection
+    (full history).
     """
-    from datetime import timedelta
-
+    from pyspark.sql import Window
     from pyspark.sql import functions as F
 
     if lookback_reads is None or lookback_reads <= 0:
         return silver_interval
-    anchor_row = silver_interval.agg(F.max(F.col(ts_col)).alias("_anchor_ts")).first()
-    anchor = None if anchor_row is None else anchor_row["_anchor_ts"]
-    if anchor is None:
-        return silver_interval
-    cutoff = anchor - timedelta(
-        minutes=lookback_window_minutes(lookback_reads, interval_minutes=interval_minutes)
+    ranked = silver_interval.withColumn(
+        "_rn",
+        F.row_number().over(Window.partitionBy("meter_id").orderBy(F.col(ts_col).desc())),
     )
-    return silver_interval.where(F.col(ts_col) >= F.lit(cutoff))
+    return ranked.where(F.col("_rn") <= lookback_reads).drop("_rn")
 
 
 def feature_spark_schema():  # type: ignore[no-untyped-def]  # -> pyspark.sql.types.StructType
@@ -299,7 +277,7 @@ def build_features_distributed(
 ):  # -> pyspark.sql.DataFrame
     """Spark: build the per-meter feature matrix distributed, one row per meter.
 
-    Groups the (already :func:`filter_recent_window`-filtered) Silver frame by
+    Groups the (already :func:`select_recent_reads`-trimmed) Silver frame by
     ``meter_id`` and runs :func:`build_features` on each meter's pandas group --
     tiny (<= ``lookback_reads`` rows) -- via ``applyInPandas``, so the feature
     build never collects the fleet to the driver. Returns a Spark DataFrame with

@@ -137,10 +137,10 @@ def _latest_model_version(model_name: str) -> str:
     return str(max(versions, key=lambda mv: int(mv.version)).version)
 
 
-# Per-executor model cache: each Python worker process loads the pinned UC model
+# Per-worker model cache: each Python worker process loads the pinned UC model
 # AT MOST ONCE (keyed by name+version), NOT once per meter group, so the
-# applyInPandas scoring stays cheap across the fleet. Populated lazily on the
-# executor inside the scoring UDF.
+# applyInPandas scoring stays cheap across the fleet. Populated lazily inside the
+# scoring UDF, which runs in the executor's Python worker process.
 _MODEL_CACHE: dict = {}
 
 
@@ -195,24 +195,26 @@ def run(
 ) -> None:
     """Score Silver DISTRIBUTED and overwrite gold_ev_pv_predictions.
 
-    (1) Pin the latest registered model version on the driver. (2) Push the 48h /
-    576-read lookback down to the Silver scan (~8B -> ~576M rows). (3) Group by
-    meter and feature+score each meter's tiny window on an executor via
-    applyInPandas (model loaded once per worker), writing one row/meter -- the
-    driver never collects the fleet (the old silver.select(...).toPandas() blew
-    collectAsArrow > driver.maxResultSize at 8.064B rows). ``scored_ts`` is stamped
-    in Spark afterwards so the cluster clock remains authoritative.
+    (1) Pin the latest registered model version on the driver. (2) Keep EXACTLY
+    each meter's most-recent 576 reads via a distributed row_number window
+    (preserves per-meter semantics for sparse/stale meters; thins the ~8B-row scan
+    to ~576M rows). (3) Group by meter and feature+score each meter's tiny window on
+    an executor via applyInPandas (model loaded once per Python worker process),
+    writing one row/meter -- the driver never collects the fleet (the old
+    silver.select(...).toPandas() blew collectAsArrow > driver.maxResultSize at
+    8.064B rows). ``scored_ts`` is stamped in Spark afterwards so the cluster clock
+    remains authoritative.
     """
     from pyspark.sql.functions import current_timestamp
 
     from analytics.jobs._common import get_or_create_spark, overwrite_table
-    from analytics.ml.features import NEEDED_COLUMNS, filter_recent_window
+    from analytics.ml.features import NEEDED_COLUMNS, select_recent_reads
 
     spark = get_or_create_spark("gold_ev_pv_predictions")
     model_version = _latest_model_version(model_name)
 
     silver = spark.table(silver_table).select(*NEEDED_COLUMNS)
-    silver = filter_recent_window(silver)
+    silver = select_recent_reads(silver)
 
     scored = silver.groupBy("meter_id").applyInPandas(
         _score_meter_group(model_name, model_version),

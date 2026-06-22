@@ -8,10 +8,14 @@ Two scale corrections (mirroring ``gold_grid_topology``) replace the old
 ``silver.select(...).toPandas()`` that collected the whole fleet to the driver
 and blew ``collectAsArrowToPython > spark.driver.maxResultSize`` at 8.064B rows:
 
-1. **Lookback pushdown.** EV/PV detection only needs each meter's recent
-   behaviour, so a 48h / 576-read predicate (anchored to ``max(event_ts)`` in the
-   data; see :data:`analytics.ml.features.LOOKBACK_READS`) is pushed down to the
-   Silver scan, bounding the read to ~576M rows, not ~8B.
+1. **Per-meter lookback selection.** EV/PV detection only needs each meter's
+   recent behaviour, so a distributed ``row_number`` window keeps EXACTLY each
+   meter's most-recent 576 reads (see
+   :func:`analytics.ml.features.select_recent_reads` /
+   :data:`~analytics.ml.features.LOOKBACK_READS`) -- preserving per-meter semantics
+   for sparse/stale meters too -- thinning the ~8B-row scan to ~576M rows before
+   the feature build. This reads all of (projected) Silver and shuffles by
+   ``meter_id``; it is fully distributed (no driver collect).
 2. **Per-meter applyInPandas.** Rows are grouped by ``meter_id`` and each meter's
    tiny window (<= 576 rows) is classified on an executor through the SAME pure
    :func:`detect_ev_pv`, writing one row/meter with a distributed Spark write --
@@ -76,16 +80,17 @@ def _detection_spark_schema():  # type: ignore[no-untyped-def]
 def run(silver_table: str = _SILVER_INTERVAL) -> None:
     from analytics.core.ev_pv import detect_ev_pv
     from analytics.jobs._common import get_or_create_spark, overwrite_table
-    from analytics.ml.features import LOOKBACK_READS, filter_recent_window, lookback_window
+    from analytics.ml.features import LOOKBACK_READS, lookback_window, select_recent_reads
 
     spark = get_or_create_spark("gold_ev_pv_detection")
 
-    # (1) Push the 48h / 576-read lookback predicate down to the Silver scan so
-    # Spark reads ~576M rows, not ~8B. (2) Group by meter and classify each meter's
-    # tiny window on an executor via applyInPandas -- one row/meter, distributed
-    # write -- so the driver never collects the fleet.
+    # (1) Keep EXACTLY each meter's most-recent 576 reads via a distributed
+    # row_number window (preserves per-meter semantics for sparse/stale meters),
+    # thinning the ~8B-row scan to ~576M rows. (2) Group by meter and classify each
+    # meter's tiny window on an executor via applyInPandas -- one row/meter,
+    # distributed write -- so the driver never collects the fleet.
     silver = spark.table(silver_table).select(*_NEEDED_COLUMNS)
-    silver = filter_recent_window(silver)
+    silver = select_recent_reads(silver)
 
     def _classify_meter_group(pdf):  # type: ignore[no-untyped-def]  # executor; one meter per call
         # Trim to the most-recent LOOKBACK_READS reads (the same per-meter window

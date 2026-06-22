@@ -200,7 +200,7 @@ def run(
         NEEDED_COLUMNS,
         build_features_distributed,
         feature_matrix,
-        filter_recent_window,
+        select_recent_reads,
     )
     from analytics.ml.train_ev_pv import MAX_DEPTH, N_ESTIMATORS, PV_DEVICE_TYPE, RANDOM_STATE
 
@@ -209,9 +209,11 @@ def run(
     # Build features DISTRIBUTED, then collect ONLY the bounded per-meter feature
     # table to fit sklearn -- never the row-scaling Silver frame (the old
     # silver.select(...).toPandas() blew collectAsArrow > driver.maxResultSize at
-    # 8.064B rows). (1) push the 48h / 576-read lookback down to the Silver scan
-    # (~8B -> ~576M rows); (2) groupBy('meter_id').applyInPandas builds each meter's
-    # tiny window into one feature row on an executor; (3) collect that result.
+    # 8.064B rows). (1) keep EXACTLY each meter's most-recent 576 reads via a
+    # distributed row_number window (preserves per-meter semantics for sparse/stale
+    # meters; thins the ~8B-row scan to ~576M); (2) groupBy('meter_id').applyInPandas
+    # builds each meter's tiny window into one feature row on an executor; (3) collect
+    # that result.
     #
     # COLLECTED-SIZE PROOF: the feature table is ONE row per meter -- ~1M rows x
     # (15 float64 features = 120 B + 2 short string ids ~= 40 B) ~= 160 MB. Bounded
@@ -220,7 +222,7 @@ def run(
     # matrix in one process to fit, so this collect is intentional. (See
     # tests/test_evpv_pv_distribution.py::test_collected_feature_table_size_is_bounded.)
     silver = spark.table(silver_table).select(*NEEDED_COLUMNS)
-    silver = filter_recent_window(silver)
+    silver = select_recent_reads(silver)
     features = build_features_distributed(silver).toPandas()
     if features.empty:
         raise ValueError(f"No meters found in {silver_table}; cannot train.")

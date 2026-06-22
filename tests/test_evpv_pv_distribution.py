@@ -6,9 +6,10 @@ score_pv) used to collect the WHOLE fleet to the driver
 (``silver.select(...).toPandas()``), which blows
 ``collectAsArrowToPython > spark.driver.maxResultSize`` at 8.064B rows. They now:
 
-1. push a 48h / 576-read lookback predicate DOWN to the Silver scan
-   (:func:`analytics.ml.features.filter_recent_window`), so Spark reads ~576M
-   rows, not ~8B; and
+1. keep EXACTLY each meter's most-recent 576 reads via a distributed per-meter
+   ``row_number`` window (:func:`analytics.ml.features.select_recent_reads`) --
+   preserving per-meter semantics for sparse/stale meters -- thinning the ~8B-row
+   scan to ~576M rows before the feature build; and
 2. build features + classify/score per meter via
    ``groupBy('meter_id').applyInPandas`` -- one row/meter, distributed write -- so
    the driver never collects the row-scaling Silver frame.
@@ -18,7 +19,8 @@ is partition-invariant pure pandas, so it can be simulated and compared), that:
 
 * no full-fleet driver collect of Silver remains in any of the five paths (source
   gates + the explicit no-``toPandas``/``collect`` checks);
-* the 48h / 576-read lookback filter is wired in before the distributed build;
+* the per-meter last-576-read lookback selection (not a global time cutoff) is
+  wired in before the distributed build, and keeps sparse/stale meters intact;
 * the distributed feature build and detection equal their whole-frame references;
 * the ONLY driver collect left in TRAINING is the bounded per-meter feature table,
   whose size is proven to sit ~200x under the 30 GiB driver result limit; and
@@ -44,11 +46,9 @@ from analytics.core.ev_pv import GOLD_EV_PV_COLUMNS, detect_ev_pv
 from analytics.ml.features import (
     FEATURE_COLUMNS,
     ID_COLUMNS,
-    LOOKBACK_INTERVAL_MINUTES,
     LOOKBACK_READS,
     build_features,
     lookback_window,
-    lookback_window_minutes,
 )
 from tests.fixtures_analytics import (
     ev_meter_intervals,
@@ -86,9 +86,21 @@ def test_no_full_fleet_silver_collect_remains() -> None:
         assert ".select(*NEEDED_COLUMNS).toPandas()" not in src, mod.__name__
 
 
-def test_lookback_filter_is_applied_before_any_build() -> None:
+def test_per_meter_lookback_selection_is_applied_before_any_build() -> None:
     for mod in _ALL_JOBS:
-        assert "filter_recent_window" in inspect.getsource(mod), mod.__name__
+        assert "select_recent_reads" in inspect.getsource(mod), mod.__name__
+
+
+def test_select_recent_reads_is_per_meter_not_global_cutoff() -> None:
+    # Lock in the per-meter row_number window (the correctness fix): it must NOT be
+    # a fleet-wide `event_ts >= max(event_ts) - 48h` cutoff, which drops/thins
+    # sparse + stale meters. A regression back to that global cutoff fails here.
+    src = inspect.getsource(features_mod.select_recent_reads)
+    assert "row_number" in src
+    assert 'partitionBy("meter_id")' in src
+    assert "orderBy" in src
+    assert "timedelta" not in src  # no time-delta cutoff
+    assert ".agg(" not in src  # no fleet-wide max(event_ts) aggregation
 
 
 def test_feature_build_and_scoring_are_distributed() -> None:
@@ -127,7 +139,7 @@ def test_training_collect_is_only_the_bounded_feature_table() -> None:
 def test_features_module_exposes_distributed_helpers() -> None:
     src = inspect.getsource(features_mod)
     for needle in (
-        "def filter_recent_window",
+        "def select_recent_reads",
         "def build_features_distributed",
         "def feature_spark_schema",
         "applyInPandas",
@@ -141,14 +153,9 @@ def test_detection_reads_event_ts_for_the_window() -> None:
     assert "event_ts" in detection_mod._NEEDED_COLUMNS
 
 
-# ── The 48h / 576-read window is exactly 48 hours ───────────────────────────────
-def test_lookback_window_is_exactly_48h() -> None:
+# ── The lookback is the last 576 reads per meter ────────────────────────────────
+def test_lookback_is_576_reads() -> None:
     assert LOOKBACK_READS == 576
-    assert LOOKBACK_READS * LOOKBACK_INTERVAL_MINUTES == 2880.0  # minutes
-    assert lookback_window_minutes() == 2880.0
-    assert lookback_window_minutes() / 60.0 == 48.0
-    # disabling falls back to the default read count, never None-math.
-    assert lookback_window_minutes(None) == 2880.0
 
 
 # ── Distribution equivalence (the applyInPandas fan-out is pure-pandas-simulable) ──
@@ -234,6 +241,47 @@ def test_detection_window_excludes_pre_48h_behaviour() -> None:
     assert row["n_intervals"] == LOOKBACK_READS
     assert row["n_bursts"] == 0  # the old 30 kW bursts are outside the window
     assert bool(row["is_ev"]) is False
+
+
+def test_stale_and_sparse_meters_keep_their_own_last_576_reads() -> None:
+    # THE BLOCKER REGRESSION GUARD. select_recent_reads is a PER-METER "last 576
+    # reads" (row_number window), NOT a fleet-wide `event_ts >= max - 48h` cutoff.
+    # Here the fleet max event_ts comes from a FRESH meter; a STALE meter's newest
+    # read is >48h earlier, and a SPARSE meter has fewer than 576 reads. A global
+    # cutoff would DROP the stale meter and THIN the sparse one; the per-meter
+    # selection must keep each meter's own most-recent reads. We assert on the pure
+    # per-meter window -- exactly what the Spark row_number window reproduces (Silver
+    # is deduped on (meter_id, event_ts), so the rank is deterministic).
+    stale = _reads("MTR-STALE", 700, 1000.0, 0, "ev_charger_site")  # ends long ago
+    sparse = _reads("MTR-SPARSE", 100, 1000.0, 10_000, "residential_single_phase")
+    fresh = _reads("MTR-FRESH", LOOKBACK_READS, 1000.0, 20_000, "residential_single_phase")
+    df = to_frame(stale + sparse + fresh)
+
+    fleet_max = pd.to_datetime(df["event_ts"]).max()
+    stale_latest = pd.to_datetime(to_frame(stale)["event_ts"]).max()
+    assert fleet_max - stale_latest > pd.Timedelta(hours=48)  # stale is >48h behind the fleet
+
+    # Per-meter selection (the semantics select_recent_reads gives, distributed).
+    counts = (
+        pd.concat(
+            [
+                lookback_window(grp, lookback_reads=LOOKBACK_READS)
+                for _, grp in df.groupby("meter_id")
+            ],
+            ignore_index=True,
+        )
+        .groupby("meter_id")
+        .size()
+    )
+    assert counts["MTR-STALE"] == LOOKBACK_READS  # kept its last 576, NOT dropped
+    assert counts["MTR-SPARSE"] == 100  # kept all it has, NOT thinned to a global window
+    assert counts["MTR-FRESH"] == LOOKBACK_READS
+
+    # ...and each still yields a full feature row (n_intervals == its kept count).
+    feats = build_features(df).set_index("meter_id")
+    assert feats.loc["MTR-STALE", "n_intervals"] == float(LOOKBACK_READS)
+    assert feats.loc["MTR-SPARSE", "n_intervals"] == 100.0
+    assert feats.loc["MTR-FRESH", "n_intervals"] == float(LOOKBACK_READS)
 
 
 # ── Collected-size proof: training's feature-table collect is bounded + tiny ────
