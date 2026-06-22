@@ -22,7 +22,7 @@
 # impossible. Tag taxonomy on every cluster:
 #   project: smart-metering  (constant isolation filter)
 #   layer:   silver|gold|ml
-#   use_case:<canonical key, matches cost_model pricing.yaml>
+#   use_case:<canonical key — the per-use_case cost-attribution tag>
 #   component:<task_key>
 resources:
   jobs:
@@ -106,8 +106,8 @@ resources:
               silver_table: "${var.catalog}.${var.schema}.silver_interval"
 
         # Gold use-case 2: transformer aggregation + overload/imbalance flags.
-        # NOTE: use_case is 'transformer_aggregation' (the cost_model key), NOT
-        # the task_key 'transformer_load'.
+        # NOTE: use_case is 'transformer_aggregation' (the canonical
+        # cost-attribution key), NOT the task_key 'transformer_load'.
         - task_key: gold_transformer_load
           depends_on:
             - task_key: build_silver

@@ -93,22 +93,54 @@ def test_evpv_model_scatters_build() -> None:
     assert evpv_page._compare(preds, "pred_is_ev", "pred_is_pv") is not None
 
 
-def test_cost_measured_vs_modeled_fig_with_data() -> None:
-    b = make_backend()
-    est = cm.get_estimate()
-    vs = cm.measured_vs_modeled(b.cost_attribution_daily(), est)
-    fig = cost_page._measured_vs_modeled_fig(vs)
-    # Two grouped series (measured + modeled) for the lined-up use-cases.
-    assert len(fig.data) == 2
+def _cost_snapshot() -> pd.DataFrame:
+    rows = [
+        ("neutral_integrity", "gold", "JOBS_COMPUTE", "DBU", 40.0, 6.0),
+        ("ev_pv_detection", "gold", "JOBS_COMPUTE", "DBU", 20.0, 3.0),
+        ("ev_pv_detection", "gold", "JOBS_COMPUTE_PHOTON", "DBU", 10.0, 1.5),
+    ]
+    df = pd.DataFrame(
+        [
+            {
+                "usage_date": pd.Timestamp("2026-06-15"),
+                "use_case": uc,
+                "layer": layer,
+                "sku_name": sku,
+                "usage_unit": unit,
+                "dbu_quantity": dbu,
+                "cost_usd": cost,
+                "snapshot_ts": pd.Timestamp("2026-06-15T02:00:00"),
+            }
+            for uc, layer, sku, unit, dbu, cost in rows
+        ]
+    )
+    for col, dtype in schemas.GOLD_COST_ATTRIBUTION_DAILY.items():
+        df[col] = df[col].astype(dtype)
+    return df
 
 
-def test_cost_measured_vs_modeled_fig_no_overlap() -> None:
-    # A snapshot with only platform-overhead tags has no modeled line to pair
-    # with → the fig falls back to an annotation figure, not a crash.
-    est = cm.get_estimate()
-    empty = pd.DataFrame(columns=list(schemas.GOLD_COST_ATTRIBUTION_DAILY.keys()))
-    vs = cm.measured_vs_modeled(empty, est)
-    # All measured NaN; the paired (notna modeled but the fig filters those with
-    # measured too) still builds an empty-annotation figure safely.
-    fig = cost_page._measured_vs_modeled_fig(vs.assign(modeled_usd_per_month=pd.NA))
+def test_cost_usecase_fig_with_data() -> None:
+    by_uc = cm.monthly_by_use_case(_cost_snapshot(), runs_per_month=30.0)
+    fig = cost_page._usecase_fig(by_uc)
+    # One horizontal bar trace over the monthly per-use_case figures.
+    assert len(fig.data) == 1
+    assert len(fig.data[0].x) == by_uc["use_case"].nunique()
+
+
+def test_cost_usecase_fig_empty_is_annotation() -> None:
+    empty = cm.monthly_by_use_case(
+        pd.DataFrame(columns=list(schemas.GOLD_COST_ATTRIBUTION_DAILY.keys())), 30.0
+    )
+    fig = cost_page._usecase_fig(empty)
+    # No crash on an empty (no-snapshot) frame — an annotation figure instead.
     assert fig is not None
+
+
+def test_cost_mock_backend_renders_empty_state() -> None:
+    # The offline mock has no measured cost, so the page's data path produces an
+    # empty snapshot — the layout/figure builders must handle it gracefully.
+    b = make_backend()
+    snapshot = b.cost_attribution_daily()
+    assert snapshot.empty
+    assert cm.measured_total(snapshot) == 0.0
+    assert cost_page.layout() is not None

@@ -28,7 +28,7 @@ multi-page analytics framework. Dash (Plotly + Flask) gives us:
 | `/transformer` | **Transformer Load** (use-case 2) | Transformers by peak load factor with overload/imbalance flags; click a bar to drill into its load profile vs nameplate. |
 | `/ev-pv` | **EV / PV Detection** (use-case 3) | PV/EV confidence scatters, detected-vs-declared comparison, detection table. |
 | `/topology` | **Grid Topology** (use-case 4, deep-dive) | 3-level drill-down: feeder → inferred cluster → meters, with agreement against the declared transformer. |
-| `/cost` | **Cost Estimate** | The `cost_model` package's run-rate estimate: per-layer baseline, the 9 use-case cost lines, and the 25k→1M extrapolation with GRAND TOTAL. |
+| `/cost` | **Cost Estimate** | The MEASURED cost of one end-to-end pipeline run (latest `gold_cost_attribution_daily` snapshot), extrapolated to a month (× runs/month from the `e2e_pipeline` schedule), broken down per use-case and per SKU. No synthetic model. |
 
 ## Architecture
 
@@ -48,7 +48,7 @@ app/
     gold.py              # derive the 4 Gold tables from interval data
     overview.py          # fleet KPIs + load curve
     topology.py          # topology drill-down helpers
-    cost.py              # adapter over the cost_model package (PR #2)
+    cost.py              # measured-cost rollups + monthly extrapolation
   pages/               # ── view layer (Dash layouts + callbacks) ──
     overview.py  neutral_integrity.py  transformer.py  ev_pv.py
     topology.py  cost.py
@@ -149,4 +149,5 @@ uv run pytest -q                # data layer + transforms + callback helpers
 
 Coverage focuses on the testable core: backend schema-conformance and seeded
 signal, each Gold algorithm against hand-built fixtures, the topology/overview
-helpers, the `cost_model` adapter, and app routing/registration.
+helpers, the measured-cost rollups + monthly extrapolation, and app
+routing/registration.

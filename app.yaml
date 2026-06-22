@@ -1,10 +1,9 @@
 # Databricks Apps manifest for the Smart Metering analytics app.
 #
 # This file MUST live at the root of the source directory uploaded to the app
-# (the repo root — gunicorn imports `app.main:server` and the `app` package
-# imports `cost_model`, both resolved off this root). The Databricks Apps
-# runtime reads it to install deps (pip install -r requirements.txt) and start
-# the app.
+# (the repo root — gunicorn imports `app.main:server`, resolved off this root).
+# The Databricks Apps runtime reads it to install deps (pip install -r
+# requirements.txt) and start the app.
 #
 # The app is served by gunicorn behind the platform's HTTPS front door. We bind
 # 0.0.0.0 on $DATABRICKS_APP_PORT — the one variable the runtime substitutes
