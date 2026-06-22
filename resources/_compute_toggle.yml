@@ -36,12 +36,24 @@
 # by either overlay below. cost_snapshot is already serverless and has no classic
 # spec, so it is not in the classic overlay either.
 #
-# CLASSIC SIZING ON RECORD: every batch task's classic cluster was r5d.2xlarge,
-# autoscale 2->8, SINGLE_USER, ON_DEMAND (no spot) -- an identical
-# SHAPE across all batch tasks, differing only in per-use_case custom_tags (and ML
-# libraries). That shape is preserved once as the `&batch_classic` anchor below and
-# re-applied per task with its own custom_tags, so the classic sizing is preserved
-# in-repo (not only in git history) and switching back is instant.
+# CLASSIC SIZING (8B-ROW SCALE): the classic clusters are now sized for the real
+# 28-day dataset (1M meters x 8064 intervals = ~8.064B rows / ~4 TB), NOT the old
+# 12M-row 1-hour sample. They were uniformly r5d.2xlarge autoscale 2->8 (16->64 vCPU);
+# at 8B rows that is infeasible (build_silver's ~4 TB dedup shuffle and the gold
+# correlation alone would run many hours / spill-thrash). The single shape is replaced
+# by THREE preserved tiers, each SINGLE_USER + ON_DEMAND (no spot) on the storage-
+# optimized i3 family (large local NVMe for shuffle/spill), differing only in size:
+#   * &batch_classic         MEDIUM  i3.2xlarge autoscale 4->16 (32->128 vCPU) --
+#                            every batch task EXCEPT the two heavy ones below, incl.
+#                            the gold groupBys/windows, train/score, and all six
+#                            standalone use-case jobs that scan the 8B-row silver.
+#   * &silver_classic        HEAVY   i3.4xlarge autoscale 8->16 (128->256 vCPU) --
+#                            build_silver only (the ~4 TB dedup shuffle = heaviest stage).
+#   * &gold_topology_classic HEAVY   i3.4xlarge autoscale 4->12 (64->192 vCPU) --
+#                            gold_grid_topology only (voltage-correlation matrices).
+# Each tier is one anchor reused per task with the task's own custom_tags, so the
+# per-use_case cost attribution and the instant serverless<->classic switch-back are
+# both preserved exactly as in PR #38 -- only the node type / worker counts changed.
 
 variables:
   # The documented toggle knob. Bound to `serverless` by the default `dev` target
@@ -51,31 +63,83 @@ variables:
     description: "Batch compute mode: serverless (default) | classic. Switched via deploy target (dev | dev_classic)."
     default: serverless
 
-  # The PRESERVED classic batch cluster shape (the on-record sizing). One shape for
-  # every batch task; per-task custom_tags are layered on at each use site so
-  # per-use_case cost attribution (system.billing.usage.custom_tags) stays at full
-  # fidelity in classic mode. Held in a complex variable purely so the &batch_classic
-  # YAML anchor lives in a valid position and is reused below.
+  # MEDIUM tier -- the default classic batch shape, applied to every batch task
+  # EXCEPT build_silver and gold_grid_topology (which get the heavy tiers below).
+  # Per-task custom_tags are layered on at each use site so per-use_case cost
+  # attribution (system.billing.usage.custom_tags) stays at full fidelity in classic
+  # mode. Held in a complex variable purely so the &batch_classic YAML anchor lives
+  # in a valid position and is reused below.
   classic_batch_cluster:
     type: complex
-    description: "On-record classic batch cluster shape (r5d.2xlarge, autoscale 2->8, SINGLE_USER, ON_DEMAND no spot)."
+    description: "MEDIUM classic batch tier for 8B-row scale (i3.2xlarge, autoscale 4->16, SINGLE_USER, ON_DEMAND no spot). All batch tasks except build_silver / gold_grid_topology."
     default: &batch_classic
       # Dedicated single-user so the cluster has Unity Catalog enabled (UC tables +
       # /Volumes) and full Python / mapInPandas / applyInPandas / toPandas support.
       data_security_mode: SINGLE_USER
       single_user_name: ${workspace.current_user.userName}
       spark_version: "15.4.x-scala2.12"
-      # Memory-optimized r5d (NVMe local disk for shuffle/spill); batch CAN autoscale
-      # (unlike the fixed-size streaming clusters), so 2->8 workers with load.
-      node_type_id: "r5d.2xlarge"
+      # Storage-optimized i3 (large local NVMe for shuffle/spill at 8B-row scale).
+      # Batch CAN autoscale (unlike the fixed-size streaming clusters). Bumped from
+      # the old r5d.2xlarge 2->8 (16->64 vCPU, sized for the 12M-row sample) to
+      # i3.2xlarge 4->16 (32->128 vCPU) so the gold groupBys / window reductions and
+      # the standalone use-case jobs that scan the 8B-row silver stay tractable.
+      node_type_id: "i3.2xlarge"
       autoscale:
-        min_workers: 2
-        max_workers: 8
+        min_workers: 4
+        max_workers: 16
       # ON-DEMAND ONLY: every node (driver + workers) is on-demand so no node can be
       # lost to spot reclamation mid-run. The prior spot/fallback availability and
       # on-demand-driver pinning were removed deliberately for run reliability.
       aws_attributes:
         availability: ON_DEMAND
+
+  # HEAVY tier for build_silver -- the parse/type/DEDUP of the full 8B-row bronze.
+  # Dedup is a full ~4 TB shuffle (the single heaviest stage in the platform), so
+  # this tier gets 2x the cores-per-node and 2x the local NVMe of the medium tier
+  # (i3.4xlarge = 16 vCPU / 122 GiB / 2x1.9TB NVMe) and autoscales 8->16 workers
+  # (128->256 vCPU, ~60 TB aggregate NVMe at max for shuffle spill). shuffle
+  # partitions are raised so each ~4 TB-shuffle partition is ~GB-scale (not the
+  # ~20 GB/partition the default 200 would give) -- the spill-thrash that made the
+  # old r5d.2xlarge 2->8 cluster infeasible on this stage.
+  classic_silver_cluster:
+    type: complex
+    description: "HEAVY classic tier for build_silver (8B-row dedup/shuffle): i3.4xlarge, autoscale 8->16, SINGLE_USER, ON_DEMAND no spot."
+    default: &silver_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      node_type_id: "i3.4xlarge"
+      autoscale:
+        min_workers: 8
+        max_workers: 16
+      aws_attributes:
+        availability: ON_DEMAND
+      spark_conf:
+        # ~2048 initial shuffle partitions => ~2 GB/partition pre-AQE for a ~4 TB
+        # dedup shuffle; AQE (on by default in DBR 15.4) then coalesces/splits to
+        # the advisory partition size at runtime.
+        spark.sql.shuffle.partitions: "2048"
+
+  # HEAVY tier for gold_grid_topology -- the per-feeder voltage-correlation matrices.
+  # Even capped at O(2000^2) per (region, substation, feeder) group, the cross-meter
+  # correlation is shuffle- and CPU-heavy over the 8B-row silver, so it gets the
+  # i3.4xlarge node (NVMe + cores) and autoscales 4->12 (64->192 vCPU). Lighter than
+  # build_silver (bounded per group), heavier than the medium gold / ML tasks.
+  classic_gold_topology_cluster:
+    type: complex
+    description: "HEAVY classic tier for gold_grid_topology (voltage-correlation over 8B-row silver): i3.4xlarge, autoscale 4->12, SINGLE_USER, ON_DEMAND no spot."
+    default: &gold_topology_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      node_type_id: "i3.4xlarge"
+      autoscale:
+        min_workers: 4
+        max_workers: 12
+      aws_attributes:
+        availability: ON_DEMAND
+      spark_conf:
+        spark.sql.shuffle.partitions: "1024"
 
   # ML cluster libraries (classic only -- on serverless these come from the
   # `environment` below, not cluster libraries). scikit-learn = the model; mlflow =
@@ -227,7 +291,7 @@ targets:
           tasks:
             - task_key: build_silver
               new_cluster:
-                <<: *batch_classic
+                <<: *silver_classic
                 custom_tags:
                   project: smart-metering
                   layer: silver
@@ -259,7 +323,7 @@ targets:
                   component: gold_ev_pv_detection
             - task_key: gold_grid_topology
               new_cluster:
-                <<: *batch_classic
+                <<: *gold_topology_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
@@ -395,7 +459,7 @@ targets:
                   component: gold_ev_pv_detection
             - task_key: gold_grid_topology
               new_cluster:
-                <<: *batch_classic
+                <<: *gold_topology_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
