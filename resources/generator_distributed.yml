@@ -1,0 +1,76 @@
+# Asset Bundle fragment for the Spark-distributed generator job.
+#
+# This job replaces the single-driver generator (generator_ingest.yml) with a
+# fully distributed Spark implementation that parallelizes generation across
+# executors. At 1M meters x 28 days (8.064B rows), wall-clock is estimated at
+# ~1-2 hours vs the previous ~4.5 days.
+#
+# CRITICAL: This job writes to the SAME landing volume path as the old generator,
+# so the existing bronze_ingest Auto Loader stream works unchanged. Same output
+# contract (NDJSON record schema), same file format, same semantics.
+resources:
+  jobs:
+    smart_metering_generator_distributed:
+      name: "[${bundle.target}] smart-metering distributed generator"
+      tags:
+        project: smart-metering
+        use_case: _generator
+      tasks:
+        - task_key: generate_distributed
+          spark_python_task:
+            python_file: ../src/generator_distributed.py
+            parameters:
+              - "--num-meters"
+              - "1000000"
+              - "--interval-seconds"
+              - "300"
+              - "--max-intervals"
+              - "8064"
+              - "--output-path"
+              - "${var.landing_path}"
+              - "--num-partitions"
+              - "256"
+          new_cluster:
+            # UC access mode: dedicated single-user for Unity Catalog tables + volumes
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_version: "15.4.x-scala2.12"
+            # Cluster sizing for distributed write of ~8B rows (1M meters x 8064 intervals).
+            # Strategy: parallelized generation across executors, not a driver loop.
+            #
+            # Sizing rationale:
+            # - Target: 8.064B rows at ~500 bytes/row (JSON) = ~4 TB of generated data
+            # - Parallelism: 256 partitions (num_partitions) => ~31.5M rows/partition
+            # - Driver: i3.xlarge (4 vCPU / 30.5 GiB) for coordinating + topology broadcast
+            # - Workers: 32 x i3.2xlarge (8 vCPU / 61 GiB each) = 256 vCPU / ~2 TB RAM
+            #   => 8 partitions/worker at 256 total partitions, ~250M rows/worker
+            # - Estimated wall-clock: ~1-2 hours (UDF overhead + JSON serialization + write)
+            #
+            # The i3 family gives local NVMe storage (useful for shuffle spill if needed)
+            # and balanced CPU/memory for the UDF-heavy workload. Adjust worker count
+            # up/down to tune wall-clock vs cost. 32 workers is conservative; 16-24 may
+            # suffice if 2-3 hours is acceptable.
+            driver_node_type_id: "i3.xlarge"
+            node_type_id: "i3.2xlarge"
+            # Fixed-size cluster: no autoscaling for a bounded batch job
+            num_workers: 32
+            # Reliability: pin the DRIVER to on-demand so spot reclamation can't kill it
+            aws_attributes:
+              availability: SPOT_WITH_FALLBACK
+              first_on_demand: 1
+            # Spark config tuning for UDF-heavy + write-heavy workload
+            spark_conf:
+              # Increase driver memory for topology broadcast (~hundreds of MB for 1M meters)
+              spark.driver.memory: "24g"
+              # Executor memory: leave headroom for off-heap (local NVMe shuffle)
+              spark.executor.memory: "48g"
+              # Parallelism: align with num_partitions
+              spark.sql.shuffle.partitions: "256"
+              # Write parallelism: one file per partition (256 part-*.txt files)
+              # Auto Loader will read all of them in the bronze_ingest stream
+              spark.sql.files.maxRecordsPerFile: "0"
+            custom_tags:
+              project: smart-metering
+              layer: bronze
+              use_case: _generator
+              component: generate_distributed
