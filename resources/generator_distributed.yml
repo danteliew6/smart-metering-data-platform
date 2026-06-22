@@ -56,7 +56,7 @@ resources:
             num_workers: 32
             # ON_DEMAND ONLY: all 33 nodes (driver + 32 workers) are on-demand so the
             # ~8.064B-row bulk generate can't lose a worker to spot reclamation
-            # mid-run. Spot (SPOT_WITH_FALLBACK / first_on_demand) was removed.
+            # mid-run. The prior spot/fallback availability + driver pinning were removed.
             aws_attributes:
               availability: ON_DEMAND
             # Spark config tuning for UDF-heavy + write-heavy workload

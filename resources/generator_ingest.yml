@@ -62,8 +62,8 @@ resources:
             # Fixed-size cluster: never autoscale a streaming workload.
             num_workers: 4
             # Reliability: ON_DEMAND ONLY -- every node (driver + workers) is
-            # on-demand so cloud spot-reclamation can no longer kill the run. Spot
-            # (SPOT_WITH_FALLBACK / first_on_demand) was removed deliberately.
+            # on-demand so cloud spot-reclamation can no longer kill the run. The
+            # prior spot/fallback availability + driver pinning were removed.
             aws_attributes:
               availability: ON_DEMAND
             custom_tags:
@@ -110,8 +110,8 @@ resources:
             node_type_id: "m5d.large"
             num_workers: 1
             # Reliability: ON_DEMAND ONLY -- every node (driver + workers) is
-            # on-demand so cloud spot-reclamation can no longer kill the run. Spot
-            # (SPOT_WITH_FALLBACK / first_on_demand) was removed deliberately.
+            # on-demand so cloud spot-reclamation can no longer kill the run. The
+            # prior spot/fallback availability + driver pinning were removed.
             aws_attributes:
               availability: ON_DEMAND
             custom_tags:

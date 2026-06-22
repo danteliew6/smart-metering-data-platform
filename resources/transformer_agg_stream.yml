@@ -44,8 +44,8 @@ resources:
             node_type_id: "r5d.2xlarge"
             # ON_DEMAND ONLY for an always-on stream: a reclaimed spot node kills the
             # whole query (root-caused as the crash on the other always-on jobs), so
-            # every node (driver + workers) is on-demand. Spot (SPOT_WITH_FALLBACK /
-            # first_on_demand) was removed deliberately.
+            # every node (driver + workers) is on-demand. The prior spot/fallback
+            # availability + driver pinning were removed deliberately.
             aws_attributes:
               availability: ON_DEMAND
             # Fixed-size cluster: never autoscale a streaming workload.

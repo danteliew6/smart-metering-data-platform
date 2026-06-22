@@ -72,8 +72,8 @@ variables:
         min_workers: 2
         max_workers: 8
       # ON-DEMAND ONLY: every node (driver + workers) is on-demand so no node can be
-      # lost to spot reclamation mid-run. Spot (SPOT_WITH_FALLBACK / first_on_demand)
-      # was removed deliberately for run reliability on the large batch jobs.
+      # lost to spot reclamation mid-run. The prior spot/fallback availability and
+      # on-demand-driver pinning were removed deliberately for run reliability.
       aws_attributes:
         availability: ON_DEMAND
 
@@ -110,21 +110,29 @@ targets:
   # serverless base environment already provides numpy / pandas / pyspark.
   #
   # COST ATTRIBUTION ON SERVERLESS: serverless job usage exposes only JOB-LEVEL tags
-  # in system.billing.usage.custom_tags (NOT per-task). For SINGLE-use_case jobs
-  # (site_forecast, transformer_forecast_agg, peak_detection_predicted,
-  # neutral_windows, health_transformer_overload, pv_detection -- both its tasks are
-  # use_case `pv_detection`) the job-level tags already equal the use_case, so
-  # per-use_case attribution is preserved (same as the already-serverless
-  # cost_snapshot). For the MULTI-use_case medallion + e2e jobs, serverless collapses
-  # the 5-7 distinct use_cases to ONE job-level bucket -- so to keep per-use_case
-  # attribution there you must run them in classic mode (-t dev_classic) OR attach a
-  # per-use_case budget policy (budget_policy_id) per job. This is the documented
-  # trade-off; see the PR description.
+  # in system.billing.usage.custom_tags (NOT per-task / per-cluster custom_tags). So
+  # for each SINGLE-use_case batch job we explicitly set the full {use_case, layer,
+  # component} taxonomy as JOB-LEVEL `tags` below (mirroring the values its classic
+  # task-level custom_tags carry), making serverless DBUs attributable per use_case --
+  # the whole point of the toggle. This covers: site_forecast,
+  # transformer_forecast_agg, peak_detection_predicted, neutral_windows,
+  # health_transformer_overload, and pv_detection (its two tasks share use_case
+  # `pv_detection`, so use_case + layer are set job-level; `component` is omitted
+  # because the job spans two distinct task components that serverless cannot
+  # distinguish at job granularity). Same model as the already-serverless cost_snapshot.
+  #
+  # The MULTI-use_case jobs (medallion_analytics = 5 use_cases, e2e_pipeline) legitimately
+  # CANNOT be split at job level, so they keep only the job-level compute_mode tag and
+  # collapse to one bucket on serverless -- to keep per-use_case attribution there, run
+  # them in classic mode (-t dev_classic) where each task's cluster custom_tags attribute
+  # per-use_case, OR attach a per-use_case budget policy (budget_policy_id) per job. This
+  # remaining trade-off applies to those two jobs ONLY.
   dev:
     variables:
       compute_mode: serverless
     resources:
       jobs:
+        # MULTI-use_case: keep job-level compute_mode only; see caveat above.
         smart_metering_medallion_analytics:
           tags:
             compute_mode: serverless
@@ -136,24 +144,46 @@ targets:
               environment_key: ml_serverless
             - task_key: score_ev_pv
               environment_key: ml_serverless
+        # SINGLE-use_case: set the full taxonomy as job-level tags for serverless
+        # per-use_case attribution (values mirror the classic task custom_tags).
         smart_metering_site_forecast:
           tags:
             compute_mode: serverless
+            layer: ml
+            use_case: site_forecast
+            component: score_site_forecast
         smart_metering_transformer_forecast_agg:
           tags:
             compute_mode: serverless
+            layer: gold
+            use_case: transformer_forecast_agg
+            component: transformer_forecast_agg
         smart_metering_peak_detection_predicted:
           tags:
             compute_mode: serverless
+            layer: gold
+            use_case: peak_detection_predicted
+            component: peak_detection_predicted
         smart_metering_neutral_windows:
           tags:
             compute_mode: serverless
+            layer: gold
+            use_case: neutral_integrity_windows
+            component: neutral_windows
         smart_metering_health_transformer_overload:
           tags:
             compute_mode: serverless
+            layer: gold
+            use_case: health_transformer_overload
+            component: health_transformer_overload
+        # SINGLE-use_case (two tasks share use_case `pv_detection`): set use_case + layer
+        # job-level; component omitted (two distinct task components, indistinguishable
+        # at serverless job granularity).
         smart_metering_pv_detection:
           tags:
             compute_mode: serverless
+            layer: ml
+            use_case: pv_detection
           environments:
             - environment_key: ml_serverless
               spec: *ml_serverless_env
@@ -162,6 +192,7 @@ targets:
               environment_key: ml_serverless
             - task_key: score_pv
               environment_key: ml_serverless
+        # MULTI-use_case: keep job-level compute_mode only; see caveat above.
         smart_metering_e2e_pipeline:
           tags:
             compute_mode: serverless
