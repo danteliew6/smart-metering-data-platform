@@ -109,9 +109,9 @@ resources:
             driver_node_type_id: "r5d.2xlarge"
             node_type_id: "m5d.large"
             num_workers: 1
+            # ON_DEMAND ONLY (no spot): no node can be lost to reclamation mid-run.
             aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
+              availability: ON_DEMAND
             custom_tags:
               project: smart-metering
               layer: bronze
@@ -141,9 +141,9 @@ resources:
             spark_version: "15.4.x-scala2.12"
             node_type_id: "m5d.xlarge"
             num_workers: 4
+            # ON_DEMAND ONLY (no spot): no node can be lost to reclamation mid-run.
             aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
+              availability: ON_DEMAND
             custom_tags:
               project: smart-metering
               layer: bronze
@@ -163,9 +163,9 @@ resources:
             spark_version: "15.4.x-scala2.12"
             node_type_id: "r5d.2xlarge"
             num_workers: 8
+            # ON_DEMAND ONLY (no spot): no node can be lost to reclamation mid-run.
             aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
+              availability: ON_DEMAND
             custom_tags:
               project: smart-metering
               layer: silver

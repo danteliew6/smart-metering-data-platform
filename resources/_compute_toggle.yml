@@ -37,7 +37,7 @@
 # spec, so it is not in the classic overlay either.
 #
 # CLASSIC SIZING ON RECORD: every batch task's classic cluster was r5d.2xlarge,
-# autoscale 2->8, SINGLE_USER, SPOT_WITH_FALLBACK + on-demand driver -- an identical
+# autoscale 2->8, SINGLE_USER, ON_DEMAND (no spot) -- an identical
 # SHAPE across all batch tasks, differing only in per-use_case custom_tags (and ML
 # libraries). That shape is preserved once as the `&batch_classic` anchor below and
 # re-applied per task with its own custom_tags, so the classic sizing is preserved
@@ -58,7 +58,7 @@ variables:
   # YAML anchor lives in a valid position and is reused below.
   classic_batch_cluster:
     type: complex
-    description: "On-record classic batch cluster shape (r5d.2xlarge, autoscale 2->8, SINGLE_USER, on-demand driver)."
+    description: "On-record classic batch cluster shape (r5d.2xlarge, autoscale 2->8, SINGLE_USER, ON_DEMAND no spot)."
     default: &batch_classic
       # Dedicated single-user so the cluster has Unity Catalog enabled (UC tables +
       # /Volumes) and full Python / mapInPandas / applyInPandas / toPandas support.
@@ -71,11 +71,11 @@ variables:
       autoscale:
         min_workers: 2
         max_workers: 8
-      # Pin the DRIVER on-demand (first_on_demand: 1) so a reclaimed spot driver can't
-      # kill the run mid-flight; workers stay SPOT_WITH_FALLBACK for cost.
+      # ON-DEMAND ONLY: every node (driver + workers) is on-demand so no node can be
+      # lost to spot reclamation mid-run. Spot (SPOT_WITH_FALLBACK / first_on_demand)
+      # was removed deliberately for run reliability on the large batch jobs.
       aws_attributes:
-        availability: SPOT_WITH_FALLBACK
-        first_on_demand: 1
+        availability: ON_DEMAND
 
   # ML cluster libraries (classic only -- on serverless these come from the
   # `environment` below, not cluster libraries). scikit-learn = the model; mlflow =

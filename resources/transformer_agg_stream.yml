@@ -42,13 +42,12 @@ resources:
             # slice to pandas, rolls it up per (transformer, 5-min), and MERGEs into
             # a growing Gold table. Fixed worker count.
             node_type_id: "r5d.2xlarge"
-            # On-demand DRIVER protection for an always-on stream: a spot driver
-            # reclaimed by AWS kills the whole query (root-caused as the crash on
-            # the other always-on jobs). first_on_demand: 1 pins the driver to an
-            # on-demand instance while workers may still use spot with fallback.
+            # ON_DEMAND ONLY for an always-on stream: a reclaimed spot node kills the
+            # whole query (root-caused as the crash on the other always-on jobs), so
+            # every node (driver + workers) is on-demand. Spot (SPOT_WITH_FALLBACK /
+            # first_on_demand) was removed deliberately.
             aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
+              availability: ON_DEMAND
             # Fixed-size cluster: never autoscale a streaming workload.
             num_workers: 8
             custom_tags:

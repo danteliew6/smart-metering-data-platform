@@ -54,10 +54,11 @@ resources:
             node_type_id: "i3.2xlarge"
             # Fixed-size cluster: no autoscaling for a bounded batch job
             num_workers: 32
-            # Reliability: pin the DRIVER to on-demand so spot reclamation can't kill it
+            # ON_DEMAND ONLY: all 33 nodes (driver + 32 workers) are on-demand so the
+            # ~8.064B-row bulk generate can't lose a worker to spot reclamation
+            # mid-run. Spot (SPOT_WITH_FALLBACK / first_on_demand) was removed.
             aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
+              availability: ON_DEMAND
             # Spark config tuning for UDF-heavy + write-heavy workload
             spark_conf:
               # Increase driver memory for topology broadcast (~hundreds of MB for 1M meters)
