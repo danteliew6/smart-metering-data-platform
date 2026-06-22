@@ -96,6 +96,20 @@ variables:
       aws_attributes:
         availability: ON_DEMAND
 
+  # NOTE on the EV/PV + PV detection/ML jobs (gold_ev_pv_detection, train_ev_pv,
+  # score_ev_pv, train_pv, score_pv): these were rewritten to build features +
+  # classify/score DISTRIBUTED (no driver collect) and to keep only each meter's
+  # most-recent 576 reads via a per-meter row_number window
+  # (analytics.ml.features.select_recent_reads). Because that per-meter "last N"
+  # selection cannot push a cheap predicate to the scan, it READS ALL of the
+  # (projected) 8B-row silver and shuffles by meter_id to rank -- the SAME 8B-row
+  # silver-scan workload class &batch_classic is sized for (and lighter than
+  # build_silver's full-width ~4 TB dedup: only ~5 projected columns, and the
+  # applyInPandas groups are bounded at 576 rows). So they STAY on the MEDIUM
+  # &batch_classic tier below -- NOT a smaller tier (an earlier draft mis-sized them
+  # to i3.xlarge on the assumption of a cheap 48h pushdown, which the per-meter
+  # window correctness fix removed).
+
   # HEAVY tier for build_silver -- the parse/type/DEDUP of the full 8B-row bronze.
   # Dedup is a full ~4 TB shuffle (the single heaviest stage in the platform), so
   # this tier gets 2x the cores-per-node and 2x the local NVMe of the medium tier

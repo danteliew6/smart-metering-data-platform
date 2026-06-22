@@ -15,10 +15,14 @@
 # COMPUTE (classic <-> serverless TOGGLE -- see resources/_compute_toggle.yml):
 # both tasks are BATCH ML, so they are compute-toggled. DEFAULT `serverless` mode
 # (-t dev) runs them on serverless jobs compute with scikit-learn + mlflow supplied
-# by a serverless `environment`; `classic` mode (-t dev_classic) re-attaches each
-# task's preserved r5d.2xlarge autoscaling (2->8) task-scoped new_cluster with
-# custom_tags and the ML cluster libraries. numpy/pandas ship with DBR 15.4 and the
-# serverless base environment.
+# by a serverless `environment`; `classic` mode (-t dev_classic) attaches each
+# task's task-scoped new_cluster from the MEDIUM `&batch_classic` tier (i3.2xlarge
+# autoscale 4->16) with custom_tags and the ML cluster libraries. Both tasks build
+# features + score per meter via applyInPandas (no driver collect) and keep each
+# meter's most-recent 576 reads via a per-meter row_number window; that selection
+# reads all of the (projected) 8B-row silver and shuffles by meter_id, so it is the
+# same 8B-row silver-scan workload class &batch_classic is sized for. numpy/pandas
+# ship with DBR 15.4 and the serverless base environment.
 #
 # COST ATTRIBUTION (see ../cost_attribution/README.md): both tasks share the SINGLE
 # use_case `pv_detection`, so per-use_case attribution holds in BOTH modes -- classic

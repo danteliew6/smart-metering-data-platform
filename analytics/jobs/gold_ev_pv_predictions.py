@@ -106,8 +106,26 @@ def _predictions_spark_schema():  # type: ignore[no-untyped-def]
     )
 
 
-def _load_latest_model(model_name: str):  # type: ignore[no-untyped-def]
-    """Load the latest registered version of the UC model; return (model, version)."""
+def _predictions_payload_schema():  # type: ignore[no-untyped-def]
+    """The applyInPandas output schema: the app-facing schema MINUS ``scored_ts``.
+
+    ``scored_ts`` is stamped authoritatively in Spark (cluster clock) AFTER the
+    distributed scoring, so the per-meter UDF emits everything except it. Derived
+    from :func:`_predictions_spark_schema` so the two stay in lockstep.
+    """
+    from pyspark.sql.types import StructType
+
+    full = _predictions_spark_schema()
+    return StructType([f for f in full.fields if f.name != "scored_ts"])
+
+
+def _latest_model_version(model_name: str) -> str:
+    """Resolve the latest registered version string (driver-side, no model load).
+
+    Pins ONE version on the driver so every executor scores with the same model
+    (and so score always picks up a freshly registered version); the heavy
+    ``load_model`` happens lazily per executor in :func:`_cached_model`.
+    """
     import mlflow
     from mlflow.tracking import MlflowClient
 
@@ -116,9 +134,58 @@ def _load_latest_model(model_name: str):  # type: ignore[no-untyped-def]
     versions = client.search_model_versions(f"name = '{model_name}'")
     if not versions:
         raise ValueError(f"No registered versions found for model {model_name}.")
-    latest = max(versions, key=lambda mv: int(mv.version))
-    model = mlflow.pyfunc.load_model(f"models:/{model_name}/{latest.version}")
-    return model, str(latest.version)
+    return str(max(versions, key=lambda mv: int(mv.version)).version)
+
+
+# Per-worker model cache: each Python worker process loads the pinned UC model
+# AT MOST ONCE (keyed by name+version), NOT once per meter group, so the
+# applyInPandas scoring stays cheap across the fleet. Populated lazily inside the
+# scoring UDF, which runs in the executor's Python worker process.
+_MODEL_CACHE: dict = {}
+
+
+def _cached_model(model_name: str, version: str):  # type: ignore[no-untyped-def]
+    """Return the loaded UC pyfunc model for (name, version), caching per worker."""
+    key = (model_name, version)
+    model = _MODEL_CACHE.get(key)
+    if model is None:
+        import mlflow
+
+        mlflow.set_registry_uri("databricks-uc")
+        model = mlflow.pyfunc.load_model(f"models:/{model_name}/{version}")
+        _MODEL_CACHE[key] = model
+    return model
+
+
+def _score_meter_group(model_name: str, model_version: str):  # type: ignore[no-untyped-def]
+    """Build the applyInPandas UDF that features + scores ONE meter -> one row.
+
+    Runs on an executor: builds the meter's feature row (the same 48h/576-read
+    window as training), scores it with the per-executor-cached model, and returns
+    the app-facing payload (sans ``scored_ts``). No driver-side collect.
+    """
+
+    def _score(pdf):  # type: ignore[no-untyped-def]
+        import datetime as _dt
+
+        import pandas as pd
+
+        from analytics.ml.features import build_features, feature_matrix
+
+        payload_cols = [c for c in PREDICTIONS_COLUMNS if c != "scored_ts"]
+        feats = build_features(pdf)
+        if feats.empty:
+            return pd.DataFrame(columns=payload_cols)
+        model = _cached_model(model_name, model_version)
+        preds = pd.DataFrame(model.predict(feature_matrix(feats))).reset_index(drop=True)
+        return build_predictions(
+            feats,
+            preds,
+            model_version=model_version,
+            scored_ts=_dt.datetime(1970, 1, 1),
+        ).drop(columns=["scored_ts"])
+
+    return _score
 
 
 def run(
@@ -126,39 +193,35 @@ def run(
     *,
     model_name: str = _REGISTERED_MODEL_NAME,
 ) -> None:
-    """Load the UC model, score Silver, and overwrite gold_ev_pv_predictions."""
-    import pandas as pd
+    """Score Silver DISTRIBUTED and overwrite gold_ev_pv_predictions.
+
+    (1) Pin the latest registered model version on the driver. (2) Keep EXACTLY
+    each meter's most-recent 576 reads via a distributed row_number window
+    (preserves per-meter semantics for sparse/stale meters; thins the ~8B-row scan
+    to ~576M rows). (3) Group by meter and feature+score each meter's tiny window on
+    an executor via applyInPandas (model loaded once per Python worker process),
+    writing one row/meter -- the driver never collects the fleet (the old
+    silver.select(...).toPandas() blew collectAsArrow > driver.maxResultSize at
+    8.064B rows). ``scored_ts`` is stamped in Spark afterwards so the cluster clock
+    remains authoritative.
+    """
     from pyspark.sql.functions import current_timestamp
 
     from analytics.jobs._common import get_or_create_spark, overwrite_table
-    from analytics.ml.features import NEEDED_COLUMNS, build_features, feature_matrix
+    from analytics.ml.features import NEEDED_COLUMNS, select_recent_reads
 
     spark = get_or_create_spark("gold_ev_pv_predictions")
-    model, model_version = _load_latest_model(model_name)
+    model_version = _latest_model_version(model_name)
 
-    pdf = spark.table(silver_table).select(*NEEDED_COLUMNS).toPandas()
-    features = build_features(pdf)
-    if features.empty:
-        empty = spark.createDataFrame([], schema=_predictions_spark_schema())
-        overwrite_table(empty, _GOLD_EV_PV_PREDICTIONS)
-        return
+    silver = spark.table(silver_table).select(*NEEDED_COLUMNS)
+    silver = select_recent_reads(silver)
 
-    preds = model.predict(feature_matrix(features))
-    preds = pd.DataFrame(preds).reset_index(drop=True)
-
-    # scored_ts is stamped authoritatively in Spark (cluster clock), so the pure
-    # pandas assembly uses a placeholder that the overwrite below replaces.
-    payload = build_predictions(
-        features,
-        preds,
-        model_version=model_version,
-        scored_ts=dt.datetime(1970, 1, 1),
-    ).drop(columns=["scored_ts"])
-
-    sdf = spark.createDataFrame(payload)
-    sdf = sdf.withColumn("scored_ts", current_timestamp())
-    sdf = sdf.select(*PREDICTIONS_COLUMNS)
-    overwrite_table(sdf, _GOLD_EV_PV_PREDICTIONS)
+    scored = silver.groupBy("meter_id").applyInPandas(
+        _score_meter_group(model_name, model_version),
+        schema=_predictions_payload_schema(),
+    )
+    scored = scored.withColumn("scored_ts", current_timestamp()).select(*PREDICTIONS_COLUMNS)
+    overwrite_table(scored, _GOLD_EV_PV_PREDICTIONS)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
