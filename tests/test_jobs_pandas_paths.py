@@ -231,3 +231,84 @@ def test_per_feeder_partition_matches_whole_frame() -> None:
         per_feeder.sort_values(sort_keys).reset_index(drop=True),
         whole.sort_values(sort_keys).reset_index(drop=True),
     )
+
+
+def test_gold_transformer_load_job_has_no_fleet_collect() -> None:
+    import inspect
+
+    import analytics.jobs.gold_transformer_load as job
+
+    source = inspect.getsource(job.run)
+    assert ".toPandas(" not in source
+    assert ".collect(" not in source
+    assert ".toLocalIterator(" not in source
+    assert "collectAsArrow" not in source
+    assert ".groupBy(\"transformer_id\", \"event_ts\")" in source
+    assert "overwrite_table(gold" in source
+
+
+def test_gold_transformer_load_groupby_preserves_core_contract() -> None:
+    import pandas as pd
+
+    from analytics.core.transformer import GOLD_TRANSFORMER_LOAD_COLUMNS, aggregate_transformers
+
+    rows = shared_transformer_intervals("TX-0001", ["MTR-A1", "MTR-A2"], seed=1)
+    rows += shared_transformer_intervals("TX-0002", ["MTR-B1", "MTR-B2"], seed=44)
+    df = to_frame(rows)
+
+    whole = aggregate_transformers(df)
+    per_group = pd.concat(
+        [
+            aggregate_transformers(group)
+            for _, group in df.groupby("transformer_id", sort=True)
+        ],
+        ignore_index=True,
+    )
+
+    assert list(per_group.columns) == list(GOLD_TRANSFORMER_LOAD_COLUMNS)
+    sort_keys = ["transformer_id", "event_ts"]
+    pd.testing.assert_frame_equal(
+        per_group.sort_values(sort_keys).reset_index(drop=True),
+        whole.sort_values(sort_keys).reset_index(drop=True),
+    )
+
+
+def test_gold_neutral_integrity_job_uses_per_meter_apply_in_pandas() -> None:
+    import inspect
+
+    import analytics.jobs.gold_neutral_integrity as job
+
+    source = inspect.getsource(job.run)
+    assert ".toPandas(" not in source
+    assert ".collect(" not in source
+    assert ".toLocalIterator(" not in source
+    assert "collectAsArrow" not in source
+    assert ".groupBy(\"meter_id\").applyInPandas" in source
+
+
+def test_gold_neutral_integrity_per_meter_partition_matches_core() -> None:
+    import pandas as pd
+    from dataclasses import asdict
+
+    from analytics.core.neutral_integrity import detect_neutral_integrity, score_meter
+    from tests.fixtures_analytics import faulted_meter_intervals, healthy_meter_intervals
+
+    df = to_frame(healthy_meter_intervals("MTR-A", seed=1) + faulted_meter_intervals("MTR-B", seed=2))
+    whole = detect_neutral_integrity(df)
+    per_meter = pd.DataFrame(
+        [
+            asdict(
+                score_meter(
+                    str(meter_id),
+                    group["voltage_v_avg"],
+                    group["current_a_avg"],
+                )
+            )
+            for meter_id, group in df.groupby("meter_id", sort=True)
+        ]
+    )
+
+    pd.testing.assert_frame_equal(
+        per_meter.sort_values("meter_id").reset_index(drop=True),
+        whole.sort_values("meter_id").reset_index(drop=True),
+    )
