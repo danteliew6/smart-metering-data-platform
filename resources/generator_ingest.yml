@@ -46,21 +46,32 @@ resources:
               - "${var.catalog}.${var.schema}.bronze_meter_raw"
               - "--trigger"
               - "30 seconds"
+              # maxFilesPerTrigger sized to the bigger cluster (below). The full
+              # dataset lands as 256 part-*.txt files of ~16 GB each (~4 TB total);
+              # at 64 files/micro-batch that is ~1 TB/batch -> ~4 GB per executor
+              # core across the 256-core cluster, so each batch reads+writes well
+              # within NVMe/memory and COMMITS (the old 16 vCPU cluster could not
+              # commit even one ~512 GB batch). 256 files / 64 => ~4 micro-batches.
+              - "--max-files-per-trigger"
+              - "64"
           new_cluster:
             # UC access mode: dedicated single-user so this cluster has Unity Catalog
             # enabled (UC tables + /Volumes) and full Python/foreachBatch/MERGE support.
             data_security_mode: SINGLE_USER
             single_user_name: ${workspace.current_user.userName}
             spark_version: "15.4.x-scala2.12"
-            # Right-sized for full scale (1M meters). The file-source stream now
-            # ingests ~tens of millions of rows (1M records/interval x bounded
-            # max-intervals). Bumped from m5d.large/2-workers to give Auto Loader
-            # real parallelism + memory headroom for the larger micro-batches,
-            # while staying conservative: 4 x m5d.xlarge = 16 vCPU / 64 GiB across
-            # executors. Adjust workers up if the stream falls behind.
-            node_type_id: "m5d.xlarge"
+            # Sized for the real 8B-row / ~4 TB landing (256 x ~16 GB part-*.txt),
+            # NOT the old ~12M-row sample. The Auto Loader text read -> Delta append
+            # is a wide, IO + write-parallel scan, so we want many cores and large
+            # local NVMe (write staging + any spill). Bumped from 4 x m5d.xlarge
+            # (16 vCPU / 64 GiB -- which could not commit even the first ~512 GB
+            # micro-batch in 30 min) to 12 x i3.4xlarge workers = 192 vCPU / ~1.4 TB
+            # RAM / ~46 TB local NVMe, with an i3.2xlarge driver. Fixed-size (never
+            # autoscale a streaming workload); add workers if the stream falls behind.
+            driver_node_type_id: "i3.2xlarge"
+            node_type_id: "i3.4xlarge"
             # Fixed-size cluster: never autoscale a streaming workload.
-            num_workers: 4
+            num_workers: 12
             # Reliability: ON_DEMAND ONLY -- every node (driver + workers) is
             # on-demand so cloud spot-reclamation can no longer kill the run. The
             # prior spot/fallback availability + driver pinning were removed.
