@@ -3,11 +3,11 @@
 #
 # Databricks Apps installs Python deps with `pip install -r requirements.txt`
 # when this file is present (it takes precedence over pyproject+uv.lock — and
-# uv.lock is gitignored here anyway). The app source itself (`app/`,
-# `cost_model/`) is served from the uploaded source root and imported off the
-# path, so this file lists only the third-party libraries those modules need at
-# runtime. Keep these in sync with pyproject's `app` + `databricks` extras and
-# the core deps the app imports (pandas/numpy/pyyaml).
+# uv.lock is gitignored here anyway). The app source itself (`app/`) is served
+# from the uploaded source root and imported off the path, so this file lists
+# only the third-party libraries those modules need at runtime. Keep these in
+# sync with pyproject's `app` + `databricks` extras and the core deps the app
+# imports (pandas/numpy).
 
 # Dash app shell (pulls in Flask) + Plotly charts. See pyproject [app] extra.
 dash>=2.16
@@ -15,10 +15,9 @@ plotly>=5.18
 # Production WSGI server the app.yaml command runs `app.main:server` behind.
 gunicorn>=21.2
 
-# Data/transform layer + cost_model (pricing.yaml) runtime deps.
+# Data/transform layer runtime deps.
 pandas>=2.0
 numpy>=1.24
-pyyaml>=6.0
 
 # Live SQL-Warehouse backend (DATA_BACKEND=databricks). See pyproject
 # [databricks] extra; auth comes from the app service principal via the SDK.

@@ -1,7 +1,7 @@
 [project]
 name = "smart-metering-data-platform"
 version = "0.1.0"
-description = "Synthetic smart-meter generator, Bronze ingest, medallion analytics, run-rate cost estimator, and Dash analytics app"
+description = "Synthetic smart-meter generator, Bronze ingest, medallion analytics, measured-cost attribution, and Dash analytics app"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -10,10 +10,6 @@ dependencies = [
     # the analytical math is unit-testable on a laptop without Spark.
     "numpy>=1.24",
     "pandas>=2.0",
-    # cost_model.estimator loads its pricing.yaml at import time, so PyYAML is a
-    # core runtime dependency of the cost_model package (and anything that
-    # imports it, including the app's cost page).
-    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -81,7 +77,6 @@ dev = [
 [project.scripts]
 smart-meter-generator = "generator:main"
 smart-meter-bronze-ingest = "ingest_bronze:main"
-cost-estimator = "cost_model.estimator:_cli"
 smart-metering-app = "app.main:main"
 # Medallion job entry modules, exposed here as convenience console scripts.
 # NOTE: the Jobs (resources/*.yml) do NOT invoke these console-script names.
@@ -110,7 +105,6 @@ packages = ["analytics", "analytics.core", "analytics.jobs", "analytics.ml"]
 [tool.setuptools.package-dir]
 "" = "src"
 "analytics" = "analytics"
-"cost_model" = "cost_model"
 "app" = "app"
 
 [build-system]
@@ -120,7 +114,7 @@ build-backend = "setuptools.build_meta"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-src = ["src", "tests", "analytics", "cost_model", "app"]
+src = ["src", "tests", "analytics", "app"]
 
 [tool.ruff.lint]
 select = [
@@ -137,7 +131,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["cost_model", "app", "analytics", "generator", "ingest_bronze", "schema"]
+known-first-party = ["app", "analytics", "generator", "ingest_bronze", "schema"]
 
 # Databricks notebook-source files (notebooks/*.py) are not ordinary modules:
 # each `# COMMAND ----------` cell is independent, so the `from analytics... import
@@ -167,8 +161,7 @@ disallow_untyped_decorators = false
 # pandas-stubs types most DataFrame operations as returning Any, which trips
 # `warn_return_any` pervasively in modules that build/return DataFrames. Relax
 # only that one check for the pandas-heavy data/transform/backend modules; every
-# other strict check (untyped defs, optional handling, etc.) still applies, and
-# the pure cost_model package stays fully strict.
+# other strict check (untyped defs, optional handling, etc.) still applies.
 [[tool.mypy.overrides]]
 module = ["app.transforms.*", "app.data.*"]
 warn_return_any = false

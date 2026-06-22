@@ -72,42 +72,19 @@ def test_ev_pv_predictions_deterministic() -> None:
     pd.testing.assert_frame_equal(a, b)
 
 
-def test_cost_attribution_daily_use_cases_and_total(backend) -> None:  # type: ignore[no-untyped-def]
+def test_cost_attribution_daily_is_empty(backend) -> None:  # type: ignore[no-untyped-def]
+    # Cost is sourced SOLELY from real system.billing spend; the offline mock has
+    # none and never fabricates DBU/dollar figures, so it returns an empty,
+    # schema-shaped frame (the cost page then shows its "no snapshot yet" state).
     snap = backend.cost_attribution_daily()
-    # The canonical use_case set (4 built use-cases + 5 platform/overhead tags).
-    assert set(snap["use_case"]) == {
-        "neutral_integrity",
-        "transformer_aggregation",
-        "ev_pv_detection",
-        "grid_topology_mapping",
-        "realtime_ingestion",
-        "_silver_etl",
-        "_generator",
-        "_cost_ops",
-        "_serving",
-    }
-    # A single snapshot day, positive believable total, costs all non-negative.
-    assert snap["usage_date"].nunique() == 1
-    assert snap["cost_usd"].ge(0.0).all()
-    assert 0.0 < float(snap["cost_usd"].sum()) < 10_000.0
+    assert snap.empty
+    assert list(snap.columns) == list(schemas.GOLD_COST_ATTRIBUTION_DAILY.keys())
 
 
-def test_cost_attribution_daily_latest_equals_explicit_date(backend) -> None:  # type: ignore[no-untyped-def]
-    latest = backend.cost_attribution_daily()
-    explicit = backend.cost_attribution_daily(latest["usage_date"].iloc[0].date())
-    pd.testing.assert_frame_equal(latest, explicit)
-
-
-def test_cost_attribution_daily_missing_day_is_empty(backend) -> None:  # type: ignore[no-untyped-def]
+def test_cost_attribution_daily_empty_for_any_date(backend) -> None:  # type: ignore[no-untyped-def]
     empty = backend.cost_attribution_daily(date(2000, 1, 1))
     assert empty.empty
     assert list(empty.columns) == list(schemas.GOLD_COST_ATTRIBUTION_DAILY.keys())
-
-
-def test_cost_attribution_daily_deterministic() -> None:
-    a = make_backend().cost_attribution_daily()
-    b = make_backend().cost_attribution_daily()
-    pd.testing.assert_frame_equal(a, b)
 
 
 def test_grid_topology_documented_columns_in_order() -> None:

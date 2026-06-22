@@ -1,9 +1,10 @@
-"""Tests for the measured-cost rollups + measured-vs-modeled join.
+"""Tests for the measured-cost rollups + monthly extrapolation.
 
 Covers the pure helpers in :mod:`app.transforms.cost` that reshape the
 ``gold_cost_attribution_daily`` snapshot (total / by_use_case /
-by_use_case_x_sku) and align it with the cost_model estimate. No backend / no
-SQL — frames are built inline.
+by_use_case_x_sku), derive runs-per-month from the e2e_pipeline cron, and
+extrapolate the measured per-run cost to a month. No backend / no SQL — frames
+are built inline.
 """
 
 from __future__ import annotations
@@ -122,33 +123,94 @@ def test_measured_rollups_empty_frames_keep_columns() -> None:
     assert cm.measured_by_use_case_x_sku(empty).empty
 
 
-def test_measured_vs_modeled_join() -> None:
-    est = cm.get_estimate()
-    out = cm.measured_vs_modeled(_snapshot(), est)
+def test_measured_total_dbu() -> None:
+    assert cm.measured_total_dbu(_snapshot()) == 40.0 + 20.0 + 10.0 + 70.0
+    assert cm.measured_total_dbu(pd.DataFrame(columns=["dbu_quantity"])) == 0.0
+
+
+# ── runs-per-month from the e2e_pipeline cron ────────────────────────────────
+
+
+def test_runs_per_month_daily_cron() -> None:
+    # The e2e_pipeline's actual schedule: daily at 04:00.
+    rpm = cm.runs_per_month_from_cron("0 0 4 * * ?")
+    assert rpm is not None
+    assert round(rpm, 1) == 30.4  # 365.25 / 12
+
+
+def test_runs_per_month_every_six_hours() -> None:
+    rpm = cm.runs_per_month_from_cron("0 0 0/6 * * ?")
+    assert rpm is not None
+    assert round(rpm, 1) == round(4 * 365.25 / 12, 1)
+
+
+def test_runs_per_month_weekly() -> None:
+    rpm = cm.runs_per_month_from_cron("0 0 4 ? * MON")
+    assert rpm is not None
+    assert round(rpm, 2) == round(365.25 / 12 / 7, 2)
+
+
+def test_runs_per_month_unrecognised_returns_none() -> None:
+    assert cm.runs_per_month_from_cron(None) is None
+    assert cm.runs_per_month_from_cron("") is None
+    assert cm.runs_per_month_from_cron("0 0 8-17 * * ?") is None  # hour range
+
+
+def test_read_e2e_schedule_cron_from_bundle() -> None:
+    # The real bundle resource ships a daily cron; default basis must derive
+    # runs/month from it (not silently fall back).
+    cron = cm.read_e2e_schedule_cron()
+    assert cron == "0 0 4 * * ?"
+    rpm, basis = cm.default_runs_per_month()
+    assert rpm == 30.4
+    assert "e2e_pipeline schedule" in basis
+
+
+def test_read_e2e_schedule_cron_missing_file_is_none(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    assert cm.read_e2e_schedule_cron(tmp_path / "does_not_exist.yml") is None
+
+
+# ── monthly extrapolation ─────────────────────────────────────────────────────
+
+
+def test_extrapolate_monthly() -> None:
+    assert cm.extrapolate_monthly(10.0, 30.0) == 300.0
+
+
+def test_monthly_by_use_case_extrapolates() -> None:
+    out = cm.monthly_by_use_case(_snapshot(), runs_per_month=30.0)
     assert list(out.columns) == [
         "use_case",
-        "label",
-        "measured_usd",
-        "modeled_usd_per_month",
+        "dbu_quantity",
+        "cost_usd_per_run",
+        "cost_usd_per_month",
     ]
     by_uc = out.set_index("use_case")
-    # Built use-cases line up: they carry a modeled line + a human label.
-    assert pd.notna(by_uc.loc["neutral_integrity", "modeled_usd_per_month"])
-    assert by_uc.loc["neutral_integrity", "label"] == "Neutral Integrity Fault Detection"
-    # ev_pv_detection's measured cost is the summed sku rows.
-    assert by_uc.loc["ev_pv_detection", "measured_usd"] == 4.5
-    # Platform-overhead tag is measured-only: kept, but no modeled line / label.
-    assert pd.isna(by_uc.loc["_silver_etl", "modeled_usd_per_month"])
-    assert by_uc.loc["_silver_etl", "label"] == "_silver_etl"
-    # Modeled-only use-cases (not in the snapshot) still appear (outer join).
-    assert "load_forecasting" in by_uc.index
-    assert pd.isna(by_uc.loc["load_forecasting", "measured_usd"])
+    # ev_pv_detection: 3.0 + 1.5 per run -> ×30 monthly.
+    assert by_uc.loc["ev_pv_detection", "cost_usd_per_run"] == 4.5
+    assert by_uc.loc["ev_pv_detection", "cost_usd_per_month"] == 4.5 * 30.0
+    # The monthly total equals per-run total × runs/month.
+    assert round(out["cost_usd_per_month"].sum(), 6) == round(
+        cm.measured_total(_snapshot()) * 30.0, 6
+    )
 
 
-def test_measured_vs_modeled_empty_snapshot() -> None:
-    est = cm.get_estimate()
+def test_monthly_by_use_case_x_sku_keeps_skus() -> None:
+    out = cm.monthly_by_use_case_x_sku(_snapshot(), runs_per_month=30.0)
+    assert list(out.columns) == [
+        "use_case",
+        "sku_name",
+        "usage_unit",
+        "dbu_quantity",
+        "cost_usd_per_run",
+        "cost_usd_per_month",
+    ]
+    ev = out[out["use_case"] == "ev_pv_detection"]
+    assert set(ev["sku_name"]) == {"JOBS_COMPUTE", "JOBS_COMPUTE_PHOTON"}
+    assert (ev["cost_usd_per_month"] == ev["cost_usd_per_run"] * 30.0).all()
+
+
+def test_monthly_rollups_empty_snapshot() -> None:
     empty = pd.DataFrame(columns=list(schemas.GOLD_COST_ATTRIBUTION_DAILY.keys()))
-    out = cm.measured_vs_modeled(empty, est)
-    # With no measured rows, every modeled use-case is present, measured NaN.
-    assert len(out) == len(est.use_cases_prototype)
-    assert out["measured_usd"].isna().all()
+    assert cm.monthly_by_use_case(empty, 30.0).empty
+    assert cm.monthly_by_use_case_x_sku(empty, 30.0).empty

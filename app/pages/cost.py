@@ -1,8 +1,19 @@
-"""Cost page — run-rate estimate + 25k→1M extrapolation.
+"""Cost page — measured cost of one e2e run, extrapolated to a month.
 
-Imports the ``cost_model`` package (PR #2) via :mod:`app.transforms.cost` and
-renders the per-layer baseline, the 9 use-case incremental cost lines, and the
-GRAND TOTAL at both prototype (25k) and target (1M) scale (CONTRACT §6).
+The cost feature relies SOLELY on real measured spend: the prior-day tagged
+Databricks cost the ``cost_snapshot`` job logs into
+``gold_cost_attribution_daily`` (read through the app's data backend). There is
+no synthetic / heuristic model.
+
+Flow:
+  1. The latest snapshot day == the MEASURED cost of one end-to-end pipeline run
+     (sum of ``cost_usd`` / ``dbu_quantity`` over that day).
+  2. Monthly = per-run cost × runs-per-month, where runs-per-month is derived
+     from the ``e2e_pipeline`` job's schedule (its Quartz cron) and is editable
+     in the UI.
+  3. The monthly figure is broken down per use_case and, within each, per SKU.
+  4. system.billing lags hours, so right after a run the breakdown rows may be
+     sparse — the page says so plainly and never fabricates numbers.
 """
 
 from __future__ import annotations
@@ -17,73 +28,86 @@ from app.components import data_table, kpi_card, kpi_row, panel
 from app.theme import COLORS, base_layout, empty_figure
 from app.transforms import cost as cm
 
+_DEFAULT_RPM, _RPM_BASIS = cm.default_runs_per_month()
+
+_BILLING_LAG_NOTE = (
+    "Figures are real measured spend from system.billing (logged daily into "
+    "gold_cost_attribution_daily by the cost_snapshot job). system.billing lags "
+    "several hours, so immediately after a run the per-use-case / per-SKU rows "
+    "may be sparse — the breakdown is correct and the dollar figures fill in as "
+    "billing lands. No numbers are estimated or fabricated."
+)
+
+
+def _runs_per_month_control() -> html.Div:
+    return html.Div(
+        [
+            html.Label(
+                "Runs per month",
+                htmlFor="cost-runs-per-month",
+                style={"color": COLORS["muted"], "fontSize": "0.85rem", "marginRight": "8px"},
+            ),
+            dcc.Input(
+                id="cost-runs-per-month",
+                type="number",
+                value=_DEFAULT_RPM,
+                min=0,
+                step=0.1,
+                debounce=True,
+                style={
+                    "width": "90px",
+                    "background": COLORS.get("panel", "#1a1a1a"),
+                    "color": COLORS["text"],
+                    "border": f"1px solid {COLORS['muted']}",
+                    "borderRadius": "6px",
+                    "padding": "4px 8px",
+                },
+            ),
+            html.Span(
+                f"basis: {_RPM_BASIS}",
+                style={"color": COLORS["muted"], "fontSize": "0.78rem", "marginLeft": "10px"},
+            ),
+        ],
+        style={"display": "flex", "alignItems": "center", "padding": "6px 0"},
+    )
+
 
 def layout() -> html.Div:
     return html.Div(
         [
+            html.Div(
+                _BILLING_LAG_NOTE,
+                style={
+                    "color": COLORS["muted"],
+                    "fontSize": "0.85rem",
+                    "padding": "4px 0 8px",
+                },
+            ),
+            _runs_per_month_control(),
             html.Div(id="cost-kpis"),
-            html.Div(
-                [
-                    html.Div(
-                        panel(
-                            "Baseline pipeline cost by layer",
-                            dcc.Graph(id="cost-baseline-fig", config={"displayModeBar": False}),
-                            subtitle="Bronze▸Silver▸Gold + SQL serving, USD/month",
-                        ),
-                        style={"flex": "1", "minWidth": "360px"},
-                    ),
-                    html.Div(
-                        panel(
-                            "Incremental cost per use-case",
-                            dcc.Graph(id="cost-usecase-fig", config={"displayModeBar": False}),
-                            subtitle="All 9 network-analytics use-cases, marginal USD/month",
-                        ),
-                        style={"flex": "1.2", "minWidth": "420px"},
-                    ),
-                ],
-                style={"display": "flex", "gap": "18px", "flexWrap": "wrap"},
-            ),
+            html.Div(id="cost-basis-line"),
             panel(
-                "9 use-case cost lines (25k → 1M extrapolation)",
-                html.Div(id="cost-usecase-table"),
-            ),
-            html.Div(
-                [
-                    html.Div(
-                        panel("Volume & scale context", html.Div(id="cost-volume-table")),
-                        style={"flex": "1", "minWidth": "340px"},
-                    ),
-                    html.Div(
-                        panel("Grand total", html.Div(id="cost-grand-total")),
-                        style={"flex": "1", "minWidth": "340px"},
-                    ),
-                ],
-                style={"display": "flex", "gap": "18px", "flexWrap": "wrap"},
-            ),
-            # ── MEASURED prior-day cost (gold_cost_attribution_daily snapshot) ──
-            html.Div(id="cost-measured-kpis"),
-            panel(
-                "Measured vs modeled — incremental cost per use-case",
-                dcc.Graph(id="cost-measured-vs-modeled-fig", config={"displayModeBar": False}),
-                subtitle="Measured = prior-day snapshot (USD/day); modeled = "
-                "estimate (USD/month at 25k). All modeled use-cases shown; the "
-                "measured bar appears where a prior-day snapshot row exists.",
+                "Monthly cost per use-case (measured run × runs/month)",
+                dcc.Graph(id="cost-usecase-fig", config={"displayModeBar": False}),
+                subtitle="Extrapolated USD/month, one bar per measured use_case",
             ),
             html.Div(
                 [
                     html.Div(
                         panel(
-                            "Measured cost by use_case",
-                            html.Div(id="cost-measured-by-uc"),
+                            "Per use-case",
+                            html.Div(id="cost-by-uc"),
+                            subtitle="DBU/run, $/run, $/month",
                         ),
                         style={"flex": "1", "minWidth": "340px"},
                     ),
                     html.Div(
                         panel(
-                            "Measured cost by use_case × sku",
-                            html.Div(id="cost-measured-by-uc-sku"),
+                            "Per use-case × SKU",
+                            html.Div(id="cost-by-uc-sku"),
+                            subtitle="The SKUs involved in each use case",
                         ),
-                        style={"flex": "1.2", "minWidth": "420px"},
+                        style={"flex": "1.3", "minWidth": "440px"},
                     ),
                 ],
                 style={"display": "flex", "gap": "18px", "flexWrap": "wrap"},
@@ -95,308 +119,113 @@ def layout() -> html.Div:
 def register(app: Dash) -> None:
     @app.callback(
         Output("cost-kpis", "children"),
-        Output("cost-baseline-fig", "figure"),
+        Output("cost-basis-line", "children"),
         Output("cost-usecase-fig", "figure"),
-        Output("cost-usecase-table", "children"),
-        Output("cost-volume-table", "children"),
-        Output("cost-grand-total", "children"),
-        Input("cost-kpis", "id"),
+        Output("cost-by-uc", "children"),
+        Output("cost-by-uc-sku", "children"),
+        Input("cost-runs-per-month", "value"),
     )
-    def _load(_id: str) -> tuple[Any, go.Figure, go.Figure, Any, Any, Any]:
-        est = cm.get_estimate()
-        totals = cm.totals(est)
-        baseline = cm.baseline_frame(est)
-        use_cases = cm.use_case_frame(est)
-        volume = cm.volume_frame(est)
-
-        kpis = kpi_row(
-            [
-                kpi_card(
-                    f"Baseline ({totals.prototype_meters:,})",
-                    f"${totals.baseline_usd_proto:,.0f}/mo",
-                    tone="accent",
-                ),
-                kpi_card(
-                    f"All 9 use-cases ({totals.prototype_meters:,})",
-                    f"${totals.use_cases_usd_proto:,.0f}/mo",
-                    tone="warn",
-                ),
-                kpi_card(
-                    f"GRAND TOTAL ({totals.prototype_meters:,})",
-                    f"${totals.grand_total_usd_proto:,.0f}/mo",
-                    tone="good",
-                ),
-                kpi_card(
-                    f"GRAND TOTAL ({totals.target_meters:,})",
-                    f"${totals.grand_total_usd_target:,.0f}/mo",
-                    sub=f"{totals.extrapolation_factor}× extrapolation",
-                    tone="bad",
-                ),
-            ]
-        )
-
-        uc_display = use_cases.rename(
-            columns={
-                "n": "#",
-                "use_case": "use_case",
-                "incremental_usd_25k": "usd_per_month_25k",
-                "incremental_usd_1m": "usd_per_month_1m",
-            }
-        ).round(2)
-
-        return (
-            kpis,
-            _baseline_fig(baseline),
-            _usecase_fig(use_cases),
-            data_table(uc_display, page_size=9, table_id="cost-uc-table"),
-            data_table(volume, page_size=6, table_id="cost-vol-table"),
-            _grand_total_block(totals),
-        )
-
-    @app.callback(
-        Output("cost-measured-kpis", "children"),
-        Output("cost-measured-vs-modeled-fig", "figure"),
-        Output("cost-measured-by-uc", "children"),
-        Output("cost-measured-by-uc-sku", "children"),
-        Input("cost-measured-kpis", "id"),
-    )
-    def _load_measured(_id: str) -> tuple[Any, go.Figure, Any, Any]:
+    def _load(runs_per_month: float | None) -> tuple[Any, Any, go.Figure, Any, Any]:
+        rpm = float(runs_per_month) if runs_per_month and runs_per_month > 0 else _DEFAULT_RPM
         snapshot = bk.backend().cost_attribution_daily()
+
         if snapshot.empty:
             note = html.Div(
-                "No cost snapshot yet — enable the smart_metering_cost_snapshot "
-                "job (it logs prior-day tagged spend into "
-                "gold_cost_attribution_daily; system.billing is not real-time).",
-                style={"color": COLORS["muted"], "fontSize": "0.85rem", "padding": "8px 0"},
+                "No cost snapshot yet — run the e2e_pipeline job and let the "
+                "cost_snapshot job log the prior day's tagged spend into "
+                "gold_cost_attribution_daily (system.billing is not real-time, so "
+                "this lands a few hours after the run). The breakdown below fills "
+                "in once the snapshot exists.",
+                style={"color": COLORS["muted"], "fontSize": "0.9rem", "padding": "8px 0"},
             )
-            empty = empty_figure("No cost snapshot yet — enable the cost-snapshot job")
-            return note, empty, note, note
+            empty_kpis = kpi_row(
+                [
+                    kpi_card("Measured 1 run", "$0.00", sub="no snapshot yet", tone="accent"),
+                    kpi_card("Runs / month", f"{rpm:g}", tone="warn"),
+                    kpi_card("Extrapolated / month", "$0.00", sub="awaiting billing", tone="good"),
+                ]
+            )
+            return empty_kpis, note, empty_figure("No cost snapshot yet"), note, note
 
-        est = cm.get_estimate()
         snapshot_date = snapshot["usage_date"].iloc[0]
         date_str = snapshot_date.strftime("%Y-%m-%d")
-        total = cm.measured_total(snapshot)
-        by_uc = cm.measured_by_use_case(snapshot)
-        by_uc_sku = cm.measured_by_use_case_x_sku(snapshot)
-        vs = cm.measured_vs_modeled(snapshot, est)
+        per_run = cm.measured_total(snapshot)
+        per_run_dbu = cm.measured_total_dbu(snapshot)
+        monthly = cm.extrapolate_monthly(per_run, rpm)
+
+        by_uc = cm.monthly_by_use_case(snapshot, rpm)
+        by_uc_sku = cm.monthly_by_use_case_x_sku(snapshot, rpm)
 
         kpis = kpi_row(
             [
                 kpi_card(
-                    "Measured total (prior day)",
-                    f"${total:,.2f}",
-                    sub=f"snapshot {date_str}",
+                    "Measured 1 run",
+                    f"${per_run:,.2f}",
+                    sub=f"snapshot {date_str} · {per_run_dbu:,.1f} DBU",
+                    tone="accent",
+                ),
+                kpi_card("Runs / month", f"{rpm:g}", sub=_RPM_BASIS, tone="warn"),
+                kpi_card(
+                    "Extrapolated / month",
+                    f"${monthly:,.2f}",
+                    sub=f"{by_uc['use_case'].nunique()} use-cases",
                     tone="good",
                 ),
-                kpi_card("Use-cases measured", f"{by_uc['use_case'].nunique():,}", tone="accent"),
-                kpi_card("Use-case × sku rows", f"{len(by_uc_sku):,}", tone="warn"),
                 kpi_card(
-                    "Top use_case",
+                    "Top use_case / month",
                     by_uc["use_case"].iloc[0] if not by_uc.empty else "—",
-                    sub=f"${by_uc['cost_usd'].iloc[0]:,.2f}" if not by_uc.empty else None,
+                    sub=(
+                        f"${by_uc['cost_usd_per_month'].iloc[0]:,.2f}"
+                        if not by_uc.empty
+                        else None
+                    ),
                     tone="bad",
                 ),
             ]
         )
 
+        basis = html.Div(
+            [
+                html.Span("Basis: ", style={"color": COLORS["muted"]}),
+                html.Span(
+                    f"measured 1 run = ${per_run:,.2f}  ×  {rpm:g} runs/month  "
+                    f"=  ${monthly:,.2f}/month",
+                    style={"fontWeight": 600, "color": COLORS["text"]},
+                ),
+            ],
+            style={"fontSize": "0.95rem", "padding": "6px 0 2px"},
+        )
+
         return (
             kpis,
-            _measured_vs_modeled_fig(vs),
-            data_table(by_uc.round(2), page_size=10, table_id="cost-measured-uc-table"),
-            data_table(by_uc_sku.round(2), page_size=12, table_id="cost-measured-uc-sku-table"),
+            basis,
+            _usecase_fig(by_uc),
+            data_table(by_uc.round(2), page_size=12, table_id="cost-uc-table"),
+            data_table(by_uc_sku.round(2), page_size=14, table_id="cost-uc-sku-table"),
         )
 
 
-def _baseline_fig(baseline: Any) -> go.Figure:
+def _usecase_fig(by_uc: Any) -> go.Figure:
+    if by_uc.empty:
+        return empty_figure("No measured use_case rows yet")
+    ordered = by_uc.sort_values("cost_usd_per_month", ascending=True)
     fig = go.Figure()
     fig.add_trace(
         go.Bar(
-            x=baseline["component"],
-            y=baseline["usd_per_month_25k"],
-            name="25k meters",
-            marker_color=COLORS["accent"],
-        )
-    )
-    fig.add_trace(
-        go.Bar(
-            x=baseline["component"],
-            y=baseline["usd_per_month_1m"],
-            name="1M meters",
-            marker_color=COLORS["bad"],
-        )
-    )
-    fig.update_layout(
-        **base_layout(
-            height=340,
-            barmode="group",
-            yaxis={"title": "USD / month", "type": "log"},
-            legend={"orientation": "h", "y": 1.12},
-        )
-    )
-    return fig
-
-
-def _usecase_fig(use_cases: Any) -> go.Figure:
-    labels = [f"{n}. {lbl}" for n, lbl in zip(use_cases["n"], use_cases["use_case"], strict=True)]
-    fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            y=labels,
-            x=use_cases["incremental_usd_25k"],
+            y=[str(u) for u in ordered["use_case"]],
+            x=ordered["cost_usd_per_month"],
             orientation="h",
-            name="25k meters",
-            marker_color=COLORS["accent"],
-        )
-    )
-    fig.add_trace(
-        go.Bar(
-            y=labels,
-            x=use_cases["incremental_usd_1m"],
-            orientation="h",
-            name="1M meters",
-            marker_color=COLORS["bad"],
-        )
-    )
-    fig.update_layout(
-        **base_layout(
-            height=420,
-            barmode="group",
-            margin={"l": 260, "r": 24, "t": 20, "b": 40},
-            xaxis={"title": "incremental USD / month", "type": "log"},
-            yaxis={"autorange": "reversed"},
-            legend={"orientation": "h", "y": 1.12},
-        )
-    )
-    return fig
-
-
-def _measured_vs_modeled_fig(vs: Any) -> go.Figure:
-    """Grouped bars: measured prior-day vs modeled monthly per use_case.
-
-    Only use_cases that have a modeled line are shown side-by-side (the platform
-    overhead tags — _silver_etl, realtime_ingestion … — have no per-use-case
-    model line, so they're measured-only and omitted from this comparison).
-    Measured is prior-day USD; modeled is USD/month at 25k — different windows,
-    so the chart compares *shape* across use-cases, not absolute magnitudes.
-    """
-    paired = vs[vs["modeled_usd_per_month"].notna()].copy()
-    if paired.empty:
-        return empty_figure("No use_case keys line up between snapshot and model")
-    labels = [str(lbl) for lbl in paired["label"]]
-    fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            y=labels,
-            x=paired["measured_usd"].fillna(0.0),
-            orientation="h",
-            name="measured (USD/day)",
             marker_color=COLORS["good"],
-        )
-    )
-    fig.add_trace(
-        go.Bar(
-            y=labels,
-            x=paired["modeled_usd_per_month"],
-            orientation="h",
-            name="modeled (USD/month, 25k)",
-            marker_color=COLORS["accent"],
+            name="USD / month",
         )
     )
     fig.update_layout(
         **base_layout(
-            height=320,
-            barmode="group",
+            height=380,
             margin={"l": 220, "r": 24, "t": 20, "b": 40},
-            xaxis={"title": "USD", "type": "log"},
+            xaxis={"title": "extrapolated USD / month"},
             yaxis={"autorange": "reversed"},
-            legend={"orientation": "h", "y": 1.15},
+            showlegend=False,
         )
     )
     return fig
-
-
-def _grand_total_block(totals: cm.CostTotals) -> html.Div:
-    def _row(label: str, proto: float, target: float) -> html.Tr:
-        return html.Tr(
-            [
-                html.Td(label, style={"padding": "6px 12px", "color": COLORS["muted"]}),
-                html.Td(
-                    f"${proto:,.0f}",
-                    style={"padding": "6px 12px", "textAlign": "right"},
-                ),
-                html.Td(
-                    f"${target:,.0f}",
-                    style={"padding": "6px 12px", "textAlign": "right"},
-                ),
-            ]
-        )
-
-    header = html.Tr(
-        [
-            html.Th("", style={"padding": "6px 12px"}),
-            html.Th(
-                f"{totals.prototype_meters:,}",
-                style={"padding": "6px 12px", "textAlign": "right"},
-            ),
-            html.Th(
-                f"{totals.target_meters:,}",
-                style={"padding": "6px 12px", "textAlign": "right"},
-            ),
-        ]
-    )
-    body = [
-        _row("Baseline pipeline", totals.baseline_usd_proto, totals.baseline_usd_target),
-        _row("All 9 use-cases", totals.use_cases_usd_proto, totals.use_cases_usd_target),
-        html.Tr(
-            [
-                html.Td(
-                    "GRAND TOTAL / month",
-                    style={
-                        "padding": "8px 12px",
-                        "fontWeight": 700,
-                        "color": COLORS["good"],
-                    },
-                ),
-                html.Td(
-                    f"${totals.grand_total_usd_proto:,.0f}",
-                    style={
-                        "padding": "8px 12px",
-                        "textAlign": "right",
-                        "fontWeight": 700,
-                        "color": COLORS["good"],
-                    },
-                ),
-                html.Td(
-                    f"${totals.grand_total_usd_target:,.0f}",
-                    style={
-                        "padding": "8px 12px",
-                        "textAlign": "right",
-                        "fontWeight": 700,
-                        "color": COLORS["good"],
-                    },
-                ),
-            ]
-        ),
-    ]
-    return html.Div(
-        [
-            html.Table(
-                [html.Thead(header), html.Tbody(body)],
-                style={
-                    "width": "100%",
-                    "borderCollapse": "collapse",
-                    "color": COLORS["text"],
-                },
-            ),
-            html.Div(
-                f"Extrapolation factor: {totals.extrapolation_factor}× "
-                f"({totals.target_meters:,} / {totals.prototype_meters:,} meters). "
-                "All assumptions live in cost_model/pricing.yaml.",
-                style={
-                    "color": COLORS["muted"],
-                    "fontSize": "0.78rem",
-                    "marginTop": "12px",
-                },
-            ),
-        ]
-    )
