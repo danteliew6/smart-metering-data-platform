@@ -93,6 +93,37 @@ variables:
       aws_attributes:
         availability: ON_DEMAND
 
+  # MODEST tier -- the EV/PV + PV detection/ML jobs (gold_ev_pv_detection,
+  # train_ev_pv, score_ev_pv, train_pv, score_pv). These were rewritten to push a
+  # 48h / 576-read lookback predicate DOWN to the Silver scan and then build
+  # features + classify/score per meter via groupBy('meter_id').applyInPandas
+  # (analytics/ml/features.py + the job files), so they no longer scan the full
+  # 8B-row silver and no longer collect the fleet to the driver. Their ACTUAL data
+  # window is ~48h == ~576 reads/meter == ~576M rows (NOT 8B), and each per-meter
+  # pandas group is tiny (<= 576 rows). That is ~14x less data than the &batch_classic
+  # jobs that still scan all 8B rows, so these jobs get their OWN smaller tier rather
+  # than the medium one: i3.xlarge (storage-optimized, local NVMe for the per-meter
+  # groupBy shuffle/spill) autoscale 2->8 (8->32 vCPU). Still SINGLE_USER (UC +
+  # applyInPandas) + ON_DEMAND (no spot reclamation mid-run), and each use site
+  # layers on the task's own custom_tags so per-use_case cost attribution and the
+  # instant serverless<->classic switch-back are preserved exactly.
+  classic_evpv_cluster:
+    type: complex
+    description: "MODEST classic tier for the EV/PV + PV detection/ML jobs (~576M-row 48h window + per-meter applyInPandas): i3.xlarge, autoscale 2->8, SINGLE_USER, ON_DEMAND no spot."
+    default: &evpv_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      # Storage-optimized i3 (local NVMe for the meter_id groupBy shuffle/spill).
+      # Half the cores-per-node of the medium &batch_classic tier and a smaller
+      # autoscale ceiling, sized to the ~576M-row window these jobs now read.
+      node_type_id: "i3.xlarge"
+      autoscale:
+        min_workers: 2
+        max_workers: 8
+      aws_attributes:
+        availability: ON_DEMAND
+
   # HEAVY tier for build_silver -- the parse/type/DEDUP of the full 8B-row bronze.
   # Dedup is a full ~4 TB shuffle (the single heaviest stage in the platform), so
   # this tier gets 2x the cores-per-node and 2x the local NVMe of the medium tier
@@ -315,7 +346,7 @@ targets:
                   component: gold_transformer_load
             - task_key: gold_ev_pv_detection
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
@@ -332,7 +363,7 @@ targets:
             - task_key: train_ev_pv
               libraries: *ml_libraries
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
@@ -341,7 +372,7 @@ targets:
             - task_key: score_ev_pv
               libraries: *ml_libraries
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
@@ -414,7 +445,7 @@ targets:
             - task_key: train_pv
               libraries: *ml_libraries
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
@@ -423,7 +454,7 @@ targets:
             - task_key: score_pv
               libraries: *ml_libraries
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
@@ -451,7 +482,7 @@ targets:
                   component: gold_transformer_load
             - task_key: gold_ev_pv_detection
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
@@ -468,7 +499,7 @@ targets:
             - task_key: train_ev_pv
               libraries: *ml_libraries
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
@@ -477,7 +508,7 @@ targets:
             - task_key: score_ev_pv
               libraries: *ml_libraries
               new_cluster:
-                <<: *batch_classic
+                <<: *evpv_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
