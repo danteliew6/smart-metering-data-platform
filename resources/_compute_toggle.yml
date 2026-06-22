@@ -41,19 +41,26 @@
 # 12M-row 1-hour sample. They were uniformly r5d.2xlarge autoscale 2->8 (16->64 vCPU);
 # at 8B rows that is infeasible (build_silver's ~4 TB dedup shuffle and the gold
 # correlation alone would run many hours / spill-thrash). The single shape is replaced
-# by FIVE preserved tiers, each SINGLE_USER + ON_DEMAND (no spot) on the storage-
+# by SEVEN preserved tiers, each SINGLE_USER + ON_DEMAND (no spot) on the storage-
 # optimized i3 family (large local NVMe for shuffle/spill), differing only in size:
-#   * &batch_classic         MEDIUM  i3.2xlarge autoscale 4->16 (32->128 vCPU) --
-#                            every batch task EXCEPT the dedicated tiers below, incl.
-#                            train/score and standalone use-case jobs that scan silver.
-#   * &silver_classic        HEAVY   i3.4xlarge autoscale 8->16 (128->256 vCPU) --
-#                            build_silver only (the ~4 TB dedup shuffle = heaviest stage).
-#   * &gold_transformer_load_classic LARGE i3.4xlarge autoscale 6->16 (96->256 vCPU) --
-#                            full 28d / 8B-row native Spark groupBy transformer roll-up.
-#   * &gold_neutral_integrity_classic MEDIUM i3.2xlarge autoscale 4->16 (32->128 vCPU) --
-#                            full 28d scan but bounded per-meter applyInPandas scoring.
-#   * &gold_topology_classic HEAVY   i3.4xlarge autoscale 4->12 (64->192 vCPU) --
-#                            gold_grid_topology only (voltage-correlation matrices).
+#   * &batch_classic                  MEDIUM  i3.2xlarge autoscale 4->16 (32->128 vCPU) --
+#                                     every batch task EXCEPT the dedicated tiers below,
+#                                     incl. the EV/PV train/score jobs and standalone
+#                                     use-case jobs that scan the 8B-row silver.
+#   * &silver_classic                 HEAVY   i3.4xlarge autoscale 8->16 (128->256 vCPU) --
+#                                     build_silver only (the ~4 TB dedup shuffle = heaviest stage).
+#   * &gold_transformer_load_classic  LARGE   i3.4xlarge autoscale 6->16 (96->256 vCPU) --
+#                                     full 28d / 8B-row native Spark groupBy transformer roll-up.
+#   * &gold_neutral_integrity_classic MEDIUM  i3.2xlarge autoscale 4->16 (32->128 vCPU) --
+#                                     full 28d scan but bounded per-meter applyInPandas scoring.
+#   * &gold_topology_classic          HEAVY   i3.4xlarge autoscale 4->12 (64->192 vCPU) --
+#                                     gold_grid_topology only (voltage-correlation matrices).
+#   * &site_forecast_classic          DEDICATED i3.4xlarge autoscale 4->12 (64->192 vCPU) --
+#                                     score_site_forecast only (read ~2B silver + write ~288M
+#                                     forecast rows; shuffle.partitions 1024).
+#   * &neutral_windows_classic        LARGE   i3.4xlarge autoscale 8->16 (128->256 vCPU) --
+#                                     neutral_windows only (24h/7d/14d/28d windows scan up to
+#                                     the full ~8B-row silver; shuffle.partitions 2048).
 # Each tier is one anchor reused per task with the task's own custom_tags, so the
 # per-use_case cost attribution and the instant serverless<->classic switch-back are
 # both preserved exactly as in PR #38 -- only the node type / worker counts changed.
@@ -199,6 +206,58 @@ variables:
         availability: ON_DEMAND
       spark_conf:
         spark.sql.shuffle.partitions: "1024"
+
+  # DEDICATED tier for score_site_forecast -- the 5-min seasonal forecaster that
+  # reads a ~7-day lookback of silver_interval (~2B rows / ~1 TB) and WRITES
+  # gold_site_forecast (1M meters x 288 steps = ~288M rows). It runs DISTRIBUTED
+  # (groupBy(meter_id).applyInPandas, no driver collect) but the medium &batch_classic
+  # (i3.2xlarge 4->16) was flagged undersized for this heavy read+write at 8B-row
+  # scale. Promoted to the i3.4xlarge node (2x cores + 2x local NVMe per node for the
+  # per-meter shuffle and the 288M-row write) and autoscaled 4->12 (64->192 vCPU).
+  # Bounded by a SINGLE 7-day lookback window, so it is sized below the 28-day
+  # multi-window neutral tier and build_silver's full ~4 TB dedup. shuffle.partitions
+  # raised to 1024 so the ~1 TB read/groupBy shuffle is ~1 GB/partition (vs ~5 GB at
+  # the default 200); AQE then coalesces/splits at runtime.
+  classic_site_forecast_cluster:
+    type: complex
+    description: "DEDICATED classic tier for score_site_forecast (read ~2B silver + write ~288M forecast rows): i3.4xlarge, autoscale 4->12, SINGLE_USER, ON_DEMAND no spot."
+    default: &site_forecast_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      node_type_id: "i3.4xlarge"
+      autoscale:
+        min_workers: 4
+        max_workers: 12
+      aws_attributes:
+        availability: ON_DEMAND
+      spark_conf:
+        spark.sql.shuffle.partitions: "1024"
+
+  # LARGE tier for neutral_windows (use_case neutral_integrity_windows) -- the daily
+  # windowed neutral-integrity detector that loops FOUR lookback windows
+  # (24h / 7d / 14d / 28d) in one task, so the 28-day window alone scans the full
+  # ~8B-row / ~4 TB silver_interval and the run effectively makes multiple large
+  # window scans. The medium &batch_classic (i3.2xlarge 4->16) was flagged undersized
+  # for that. Sized comparable to build_silver: i3.4xlarge autoscaling 8->16
+  # (128->256 vCPU, ~60 TB aggregate NVMe at max for the repeated window shuffles)
+  # with shuffle.partitions 2048 (~2 GB/partition for a ~4 TB scan, pre-AQE). Heavier
+  # ceiling than the single-window site_forecast tier above.
+  classic_neutral_windows_cluster:
+    type: complex
+    description: "LARGE classic tier for neutral_windows (24h/7d/14d/28d windows scan up to the full ~8B-row silver): i3.4xlarge, autoscale 8->16, SINGLE_USER, ON_DEMAND no spot."
+    default: &neutral_windows_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      node_type_id: "i3.4xlarge"
+      autoscale:
+        min_workers: 8
+        max_workers: 16
+      aws_attributes:
+        availability: ON_DEMAND
+      spark_conf:
+        spark.sql.shuffle.partitions: "2048"
 
   # ML cluster libraries (classic only -- on serverless these come from the
   # `environment` below, not cluster libraries). scikit-learn = the model; mlflow =
@@ -412,7 +471,7 @@ targets:
           tasks:
             - task_key: score_site_forecast
               new_cluster:
-                <<: *batch_classic
+                <<: *site_forecast_classic
                 custom_tags:
                   project: smart-metering
                   layer: ml
@@ -448,7 +507,7 @@ targets:
           tasks:
             - task_key: neutral_windows
               new_cluster:
-                <<: *batch_classic
+                <<: *neutral_windows_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
