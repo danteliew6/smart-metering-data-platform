@@ -19,15 +19,25 @@ command:
   - "2"
 
 env:
-  # Use the LIVE SQL-Warehouse backend (not the offline mock default). Host +
-  # service-principal auth are injected by the Apps runtime — never hardcode a
-  # host or token here.
+  # PRODUCTION SERVING PATH: read from the Lakebase (managed Postgres) serving
+  # layer — the compact `app_serving_*` tables reverse-ETL'd from Gold/Silver
+  # (resources/serving/) — instead of scanning the large Gold/Silver tables on
+  # the SQL warehouse on every page load. The PG* connection vars are injected
+  # by the `database` resource binding (resources/app.yml). To fall back to the
+  # warehouse path set DATA_BACKEND=databricks (the coordinates below still
+  # apply); to run offline, DATA_BACKEND=mock.
   - name: DATA_BACKEND
-    value: "databricks"
-  # Workspace coordinates for the Gold/Silver tables (CONTRACT §1). These are
-  # the deployment's values, not code defaults (app/config.py defaults are
-  # empty). DATABRICKS_WAREHOUSE_ID can instead be wired via the Apps
-  # `sql-warehouse` resource (valueFrom: sql-warehouse) — see docs/DEPLOY_APP.md.
+    value: "lakebase"
+  # Lakebase instance name — lets the app mint/refresh its OWN short-lived OAuth
+  # database credential via the SDK (the injected PGPASSWORD is a one-shot token
+  # that expires after ~1h; a long-running app must refresh). Auth is the app
+  # service principal; never hardcode a token here.
+  - name: LAKEBASE_INSTANCE_NAME
+    value: "smart-metering-db"
+  # Workspace coordinates for the Gold/Silver tables (CONTRACT §1), retained so
+  # the warehouse fallback (DATA_BACKEND=databricks) still works and so the cost
+  # page / setup_lakebase.py keep their references. These are the deployment's
+  # values, not code defaults (app/config.py defaults are empty).
   - name: DATABRICKS_WAREHOUSE_ID
     value: "114b2f7bfa1273b1"
   - name: DATABRICKS_CATALOG

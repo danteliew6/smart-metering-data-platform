@@ -80,6 +80,19 @@ class DataBackend(ABC):
     def meter_dim(self) -> pd.DataFrame:
         """``silver_meter_dim`` rows (topology lookup)."""
 
+    def device_type_mix(self) -> pd.DataFrame:
+        """Meter counts per ``device_type`` for the overview composition chart.
+
+        Columns: ``device_type``, ``count``. The default derives this from
+        :meth:`meter_dim`, so the mock/warehouse backends need no extra method.
+        Backends that can serve a pre-aggregated count (e.g. Lakebase, which
+        reads a tiny ``app_serving_device_mix`` table instead of pulling the
+        full 1M-row meter dimension on every overview tick) override this.
+        """
+        from app.transforms.overview import device_type_mix as _mix
+
+        return _mix(self.meter_dim())
+
     # ── ML predictions & measured cost ────────────────────────────────────────
     @abstractmethod
     def ev_pv_predictions(self) -> pd.DataFrame:

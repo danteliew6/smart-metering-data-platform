@@ -15,7 +15,6 @@ from dash import Dash, Input, Output, dcc, html
 from app import backend_singleton as bk
 from app.components import data_table, kpi_card, kpi_row, panel
 from app.theme import COLORS, DEVICE_COLORS, base_layout
-from app.transforms import overview as ov
 
 
 def layout() -> html.Div:
@@ -154,7 +153,9 @@ def _load_curve_fig(b: Any) -> go.Figure:
 
 
 def _device_mix_fig(b: Any) -> go.Figure:
-    mix = ov.device_type_mix(b.meter_dim())
+    # Backend-served aggregate: avoids pulling the full meter dimension just to
+    # count by device_type (the default impl still derives it from meter_dim).
+    mix = b.device_type_mix()
     fig = go.Figure(
         go.Bar(
             x=mix["count"],

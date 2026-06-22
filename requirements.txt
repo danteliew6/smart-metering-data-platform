@@ -23,4 +23,12 @@ pyyaml>=6.0
 # Live SQL-Warehouse backend (DATA_BACKEND=databricks). See pyproject
 # [databricks] extra; auth comes from the app service principal via the SDK.
 databricks-sql-connector>=3.0
-databricks-sdk>=0.20
+databricks-sdk>=0.61
+
+# Lakebase (managed Postgres) serving backend (DATA_BACKEND=lakebase) — the
+# production serving path. See pyproject [lakebase] extra. psycopg + SQLAlchemy
+# are NOT pre-installed in the Apps runtime, so they MUST be listed here or the
+# app crashes on start when DATA_BACKEND=lakebase. The SDK (above) mints and
+# refreshes the short-lived OAuth database credential.
+psycopg[binary]>=3.1
+sqlalchemy>=2.0

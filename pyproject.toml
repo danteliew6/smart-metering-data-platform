@@ -35,6 +35,15 @@ databricks = [
     "databricks-sql-connector>=3.0",
     "databricks-sdk>=0.20",
 ]
+# Lakebase (managed Postgres) serving backend (DATA_BACKEND=lakebase). Lazy
+# imported, so only needed for the production serving path. psycopg 3 (binary)
+# is the driver; SQLAlchemy provides pooling + per-connection OAuth-token
+# injection; the SDK mints/refreshes the short-lived database credential.
+lakebase = [
+    "psycopg[binary]>=3.1",
+    "sqlalchemy>=2.0",
+    "databricks-sdk>=0.61",
+]
 # Spark is provided by the Databricks runtime in production; install locally
 # only if you want to exercise the ingest / Silver / Gold jobs end-to-end.
 spark = ["pyspark>=3.5"]

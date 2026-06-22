@@ -64,6 +64,25 @@ resources:
         Smart Metering analytics app (Dash, multi-page) over the Gold/Silver
         tables. Git-backed deployment. Tags: project=smart-metering,
         layer=serving, use_case=_serving, component=app.
+      # App resource bindings. The `database` binding attaches the Lakebase
+      # Postgres instance that holds the `app_serving_*` synced tables (the
+      # production serving path, DATA_BACKEND=lakebase). Attaching it makes the
+      # Apps runtime inject the standard PG* connection env vars (PGHOST, PGPORT,
+      # PGDATABASE, PGUSER, PGPASSWORD) the app reads in app/config.py, and
+      # grants the app's service principal CAN_CONNECT_AND_CREATE on the
+      # instance — which is also what lets the app mint/refresh its own OAuth
+      # database credential at runtime (LAKEBASE_INSTANCE_NAME in app.yaml).
+      # NOTE: the SP still needs SELECT on the synced tables in Postgres; grant
+      # it once after the first sync (see docs/LAKEBASE_SERVING.md).
+      # database_name is the logical Postgres DB the synced tables land in
+      # (setup_lakebase.py PG_DATABASE); permission enum allows only
+      # CAN_CONNECT_AND_CREATE.
+      resources:
+        - name: lakebase
+          database:
+            instance_name: smart-metering-db
+            database_name: smart_metering
+            permission: CAN_CONNECT_AND_CREATE
       # WHERE the app code lives — the public GitHub repository.
       git_repository:
         provider: gitHub

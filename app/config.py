@@ -41,11 +41,19 @@ DEFAULT_MOCK_NUM_METERS = 25_000
 DEFAULT_MOCK_SEED = 42
 
 
+DEFAULT_LAKEBASE_SCHEMA = "public"
+DEFAULT_LAKEBASE_TABLE_PREFIX = "app_serving_"
+
+
 class Backend(str, Enum):
     """Selectable data backends."""
 
     MOCK = "mock"
     DATABRICKS = "databricks"
+    # Managed-Postgres serving layer: reads the compact ``app_serving_*`` tables
+    # (reverse-ETL'd from Gold/Silver) over OAuth, instead of scanning the large
+    # Gold/Silver tables on the SQL warehouse on every page load.
+    LAKEBASE = "lakebase"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -71,6 +79,23 @@ class AppConfig:
 
     mock_num_meters: int = DEFAULT_MOCK_NUM_METERS
     mock_seed: int = DEFAULT_MOCK_SEED
+
+    # ── Lakebase (managed Postgres) serving backend ──────────────────────────
+    # Connection coordinates come from the Apps `database` resource binding
+    # (auto-injected PG* env vars). lakebase_instance lets the app mint/refresh
+    # its own OAuth credential via the SDK (more robust than a one-shot injected
+    # PGPASSWORD, which expires after ~1h). All empty under mock/databricks.
+    lakebase_instance: str = ""
+    lakebase_host: str = ""
+    lakebase_port: int = 5432
+    lakebase_database: str = ""
+    lakebase_user: str = ""
+    lakebase_password: str = ""
+    lakebase_schema: str = DEFAULT_LAKEBASE_SCHEMA
+    lakebase_table_prefix: str = DEFAULT_LAKEBASE_TABLE_PREFIX
+    # Seconds to memoize the heavy per-meter reads (collapses the duplicate
+    # fetches a single page render issues, e.g. grid_topology ×3).
+    lakebase_cache_ttl: int = 60
 
     server_host: str = "0.0.0.0"
     server_port: int = 8050
@@ -107,6 +132,19 @@ def load_config() -> AppConfig:
         token=os.environ.get("DATABRICKS_TOKEN"),
         mock_num_meters=_env_int("MOCK_NUM_METERS", DEFAULT_MOCK_NUM_METERS),
         mock_seed=_env_int("MOCK_SEED", DEFAULT_MOCK_SEED),
+        # Lakebase: prefer the resource-binding PG* env vars; LAKEBASE_INSTANCE_NAME
+        # enables SDK-based OAuth token refresh. Schema/prefix have safe defaults.
+        lakebase_instance=os.environ.get("LAKEBASE_INSTANCE_NAME", ""),
+        lakebase_host=os.environ.get("PGHOST", ""),
+        lakebase_port=_env_int("PGPORT", 5432),
+        lakebase_database=os.environ.get("PGDATABASE", ""),
+        lakebase_user=os.environ.get("PGUSER", ""),
+        lakebase_password=os.environ.get("PGPASSWORD", ""),
+        lakebase_schema=os.environ.get("LAKEBASE_SCHEMA", DEFAULT_LAKEBASE_SCHEMA),
+        lakebase_table_prefix=os.environ.get(
+            "LAKEBASE_TABLE_PREFIX", DEFAULT_LAKEBASE_TABLE_PREFIX
+        ),
+        lakebase_cache_ttl=_env_int("LAKEBASE_CACHE_TTL", 60),
         server_host=os.environ.get("APP_HOST", "0.0.0.0"),
         server_port=_env_int("APP_PORT", 8050),
     )
