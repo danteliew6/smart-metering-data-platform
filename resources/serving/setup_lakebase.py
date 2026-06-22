@@ -35,8 +35,8 @@ from databricks.sdk.service.database import (
     DatabaseCatalog,
     NewPipelineSpec,
     SyncedDatabaseTable,
-    SyncedTableSpec,
     SyncedTableSchedulingPolicy,
+    SyncedTableSpec,
 )
 
 # ── Deployment coordinates (the app's workspace; see app.yaml) ───────────────
@@ -281,6 +281,7 @@ def _pg_connect(w: WorkspaceClient):  # noqa: ANN201 - psycopg connection
 def direct_load(w: WorkspaceClient) -> None:
     import pandas as pd
     from databricks import sql as dbsql
+    from psycopg import sql as pgsql
 
     cfg = w.config
     print(f"▶ Direct-loading {len(SERVING_TABLES)} tables Delta → Postgres (public) ...")
@@ -296,22 +297,28 @@ def direct_load(w: WorkspaceClient) -> None:
             with wh.cursor() as c:
                 c.execute(f"SELECT * FROM {src}")
                 arrow = c.fetchall_arrow()
-            coldefs = ", ".join(
-                f'"{f.name}" {_pg_type(f.type)}' for f in arrow.schema
+            # Build identifiers via psycopg.sql.Identifier so column/table names
+            # are properly quoted/escaped (the Postgres type for each column is a
+            # controlled value from _pg_type, composed as a literal SQL fragment).
+            tbl_ident = pgsql.Identifier(PG_SCHEMA, tbl)
+            coldefs = pgsql.SQL(", ").join(
+                pgsql.SQL("{} {}").format(pgsql.Identifier(f.name), pgsql.SQL(_pg_type(f.type)))
+                for f in arrow.schema
             )
-            pklist = ", ".join(f'"{c}"' for c in pk)
-            collist = ", ".join(f'"{f.name}"' for f in arrow.schema)
+            pklist = pgsql.SQL(", ").join(pgsql.Identifier(c) for c in pk)
+            collist = pgsql.SQL(", ").join(pgsql.Identifier(f.name) for f in arrow.schema)
             df = arrow.to_pandas()
             # NaN/NaT -> None so psycopg writes SQL NULL.
             df = df.astype(object).where(pd.notnull(df), None)
             with pg.cursor() as cur:
-                cur.execute(f'DROP TABLE IF EXISTS "{PG_SCHEMA}"."{tbl}" CASCADE')
+                cur.execute(pgsql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(tbl_ident))
                 cur.execute(
-                    f'CREATE TABLE "{PG_SCHEMA}"."{tbl}" ({coldefs}, '
-                    f"PRIMARY KEY ({pklist}))"
+                    pgsql.SQL("CREATE TABLE {} ({}, PRIMARY KEY ({}))").format(
+                        tbl_ident, coldefs, pklist
+                    )
                 )
                 with cur.copy(
-                    f'COPY "{PG_SCHEMA}"."{tbl}" ({collist}) FROM STDIN'
+                    pgsql.SQL("COPY {} ({}) FROM STDIN").format(tbl_ident, collist)
                 ) as copy:
                     for row in df.itertuples(index=False, name=None):
                         copy.write_row(row)
@@ -321,9 +328,10 @@ def direct_load(w: WorkspaceClient) -> None:
         # let any role on the instance read the serving tables (demo-grade — for
         # tighter control, GRANT SELECT to the specific app SP role instead).
         with pg.cursor() as cur:
-            cur.execute(f'GRANT USAGE ON SCHEMA "{PG_SCHEMA}" TO PUBLIC')
+            schema_ident = pgsql.Identifier(PG_SCHEMA)
+            cur.execute(pgsql.SQL("GRANT USAGE ON SCHEMA {} TO PUBLIC").format(schema_ident))
             cur.execute(
-                f'GRANT SELECT ON ALL TABLES IN SCHEMA "{PG_SCHEMA}" TO PUBLIC'
+                pgsql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO PUBLIC").format(schema_ident)
             )
         pg.commit()
         print("  ✓ granted SELECT on serving tables to PUBLIC")

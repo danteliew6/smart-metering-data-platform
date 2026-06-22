@@ -16,19 +16,24 @@ Auth: OAuth over the app's service principal. When ``LAKEBASE_INSTANCE_NAME`` is
 set (the Apps ``database`` resource binding), the backend mints and *refreshes*
 its own short-lived database credential via the SDK — Lakebase OAuth tokens
 expire after ~1h, so a one-shot injected ``PGPASSWORD`` is not enough for a
-long-running app. The token is injected as the connection password on every
-(re)connect; ``pool_recycle`` forces stale pooled connections to reconnect with
-a fresh token. When no instance name is set, the injected ``PGPASSWORD`` is used
-as a static password (fine for short-lived / local runs).
+long-running app. Each physical connection is opened with a currently-valid
+token, and the token's expiry is stamped on the connection: a ``checkout`` guard
+retires any pooled connection whose token is at/near expiry so it reconnects
+with a fresh one. Because the staleness check keys off the token's *own* expiry
+(not the connection's age), a connection can never outlive the specific token it
+was opened with. When no instance name is set, the injected ``PGPASSWORD`` is
+used as a static password (fine for short-lived / local runs).
 """
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
-from datetime import date
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import date, datetime, timezone
+from typing import Any
 
 import pandas as pd
 
@@ -36,9 +41,39 @@ from app.config import AppConfig
 from app.data import schemas
 from app.data.base import DataBackend, FleetSummary
 
-# Refresh the OAuth credential well before its ~1h expiry, and recycle pooled
-# connections on the same cadence so no connection outlives its token.
-_TOKEN_REFRESH_S = 50 * 60
+# Lakebase OAuth tokens live ~1h. We never let a connection be opened — or
+# reused — with a token that is within this margin of expiry, and we refresh the
+# cached token the same margin ahead of time. Used as the fallback lifetime when
+# the SDK does not report an explicit expiry.
+_TOKEN_LIFETIME_FALLBACK_S = 60 * 60
+_TOKEN_REFRESH_MARGIN_S = 5 * 60
+# Backstop pool recycle: even if the per-connection token check below somehow
+# missed, no physical connection lives longer than a token could.
+_POOL_RECYCLE_S = _TOKEN_LIFETIME_FALLBACK_S - _TOKEN_REFRESH_MARGIN_S
+
+# Strict SQL identifier: a leading letter/underscore then letters/digits/
+# underscores. Schema and table names are env-configurable, so every identifier
+# that reaches a query string is validated against this and rejected otherwise
+# (defence against SQL identifier injection).
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _safe_identifier(value: str, what: str) -> str:
+    """Return ``value`` if it is a valid SQL identifier, else raise ``ValueError``.
+
+    Schema / table-prefix come from env vars (``LAKEBASE_SCHEMA`` /
+    ``LAKEBASE_TABLE_PREFIX``), so they are untrusted input as far as SQL
+    construction is concerned. Rejecting anything outside ``_IDENTIFIER_RE``
+    means the values can never carry a quote, semicolon, or whitespace into the
+    quoted identifier we build, closing the injection vector entirely.
+    """
+    if not _IDENTIFIER_RE.match(value):
+        raise ValueError(
+            f"Invalid Lakebase {what} {value!r}: identifiers must match "
+            f"{_IDENTIFIER_RE.pattern} (a letter or underscore followed by "
+            "letters, digits, or underscores)"
+        )
+    return value
 
 
 class LakebaseBackend(DataBackend):
@@ -50,7 +85,8 @@ class LakebaseBackend(DataBackend):
         self._config = config
         self._engine: Any = None  # SQLAlchemy Engine, created lazily
         self._token: str | None = None
-        self._token_minted_at = 0.0
+        # Monotonic deadline after which the cached token must not be handed out.
+        self._token_expiry = 0.0
         self._token_lock = threading.Lock()
         # Tiny TTL memo: a single page render can request the same table several
         # times (e.g. topology reads grid_topology ×3); this collapses those
@@ -59,11 +95,18 @@ class LakebaseBackend(DataBackend):
         self._cache_lock = threading.Lock()
 
     # ── Connection ────────────────────────────────────────────────────────────
-    def _oauth_token(self) -> str:
-        """Return a valid Lakebase OAuth token, refreshing before expiry."""
+    def _oauth_token(self) -> tuple[str, float]:
+        """Return ``(token, monotonic_expiry)`` for a currently-valid token.
+
+        The token is cached and reused until it is within
+        ``_TOKEN_REFRESH_MARGIN_S`` of expiry, then a fresh one is minted. The
+        expiry is returned alongside the token so the caller (``do_connect``)
+        can stamp it on the physical connection and guarantee that connection is
+        never reused past its own token's lifetime — see ``_engine_obj``.
+        """
         now = time.monotonic()
         with self._token_lock:
-            if self._token is None or (now - self._token_minted_at) > _TOKEN_REFRESH_S:
+            if self._token is None or now >= (self._token_expiry - _TOKEN_REFRESH_MARGIN_S):
                 from databricks.sdk import WorkspaceClient
 
                 # In the hosted app the SDK picks up the service principal's
@@ -74,8 +117,8 @@ class LakebaseBackend(DataBackend):
                     instance_names=[self._config.lakebase_instance],
                 )
                 self._token = cred.token
-                self._token_minted_at = now
-            return self._token  # type: ignore[return-value]
+                self._token_expiry = now + _credential_lifetime_s(cred)
+            return self._token, self._token_expiry  # type: ignore[return-value]
 
     def _engine_obj(self) -> Any:
         if self._engine is not None:
@@ -111,24 +154,58 @@ class LakebaseBackend(DataBackend):
         engine = create_engine(
             url,
             pool_pre_ping=True,
-            # Recycle connections before the OAuth token they carry expires, so a
-            # reconnect mints a fresh one (no-op for the static-password path).
-            pool_recycle=_TOKEN_REFRESH_S,
+            # Backstop only: the per-connection token check below is the real
+            # guarantee. Recycle well within a token's lifetime regardless
+            # (no-op for the static-password path).
+            pool_recycle=_POOL_RECYCLE_S,
             connect_args={"sslmode": "require"},
         )
         if use_oauth:
-
-            @event.listens_for(engine, "do_connect")
-            def _inject_token(dialect, conn_rec, cargs, cparams):  # noqa: ANN001
-                cparams["password"] = self._oauth_token()
+            event.listens_for(engine, "do_connect")(self._inject_token)
+            event.listens_for(engine, "checkout")(self._reject_stale_token)
 
         self._engine = engine
         return engine
 
+    def _token_is_stale(self, expiry: float) -> bool:
+        """True if a token expiring at monotonic ``expiry`` is within the refresh
+        margin of expiry (and so must not be opened/reused with)."""
+        return time.monotonic() >= (expiry - _TOKEN_REFRESH_MARGIN_S)
+
+    def _inject_token(self, dialect, conn_rec, cargs, cparams) -> None:  # noqa: ANN001
+        """``do_connect`` hook: open every physical connection with a currently
+        valid token and stamp that token's expiry on the connection record, so
+        :meth:`_reject_stale_token` can retire the connection before its token
+        dies — decoupling token lifetime from connection age."""
+        token, expiry = self._oauth_token()
+        cparams["password"] = token
+        conn_rec.info["token_expiry"] = expiry
+
+    def _reject_stale_token(self, dbapi_conn, conn_rec, conn_proxy) -> None:  # noqa: ANN001
+        """``checkout`` hook: a pooled connection carries the token it was opened
+        with. If that token is at/near expiry, invalidate the connection so the
+        pool transparently discards it and reconnects with a fresh token (via
+        :meth:`_inject_token`). This is what stops a connection from outliving
+        the specific token it was opened with."""
+        from sqlalchemy.exc import DisconnectionError
+
+        if self._token_is_stale(conn_rec.info.get("token_expiry", 0.0)):
+            raise DisconnectionError(
+                "Lakebase OAuth token for this connection has expired; "
+                "reconnecting with a fresh token"
+            )
+
     def _table(self, name: str) -> str:
-        """Quoted ``schema.app_serving_<name>`` identifier."""
+        """Quoted ``schema.app_serving_<name>`` identifier.
+
+        Both the env-configurable schema and the (prefix + ``name``) table
+        identifier are validated against a strict identifier regex before being
+        interpolated, so neither can inject SQL via the quoted form.
+        """
         cfg = self._config
-        return f'"{cfg.lakebase_schema}"."{cfg.lakebase_table_prefix}{name}"'
+        schema = _safe_identifier(cfg.lakebase_schema, "schema")
+        table = _safe_identifier(f"{cfg.lakebase_table_prefix}{name}", "table name")
+        return f'"{schema}"."{table}"'
 
     def _read(
         self,
@@ -313,6 +390,31 @@ class LakebaseBackend(DataBackend):
     def _select_sql(self, name: str, spec: dict[str, str]) -> str:
         cols = ", ".join(spec.keys())
         return f"SELECT {cols} FROM {self._table(name)}"
+
+
+def _credential_lifetime_s(cred: Any) -> float:
+    """Seconds the freshly-minted ``cred`` is valid for, from *now*.
+
+    Prefer the SDK's reported ``expiration_time`` (so we track the token's real
+    lifetime rather than an assumption); fall back to ``_TOKEN_LIFETIME_FALLBACK_S``
+    if it is absent/unparseable. Always clamped to ``> _TOKEN_REFRESH_MARGIN_S``
+    so a clock skew or oddly-short expiry can't make every connection look
+    instantly stale.
+    """
+    exp = getattr(cred, "expiration_time", None)
+    lifetime: float = _TOKEN_LIFETIME_FALLBACK_S
+    if exp is not None:
+        try:
+            if isinstance(exp, str):
+                exp = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            remaining = (exp - datetime.now(timezone.utc)).total_seconds()
+            if remaining > 0:
+                lifetime = remaining
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return max(lifetime, _TOKEN_REFRESH_MARGIN_S + 1)
 
 
 def _coerce(df: pd.DataFrame, spec: dict[str, str]) -> pd.DataFrame:
