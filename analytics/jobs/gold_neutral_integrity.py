@@ -1,12 +1,10 @@
 """Gold job: gold_neutral_integrity (CONTRACT.md §5 use-case 1).
 
-Thin wrapper: pull silver_interval into pandas and run the per-meter V~I
-regression detector from :mod:`analytics.core.neutral_integrity`. Per-meter
-work is embarrassingly parallel, but the detector reduces each meter to a
-single diagnostics row so the Gold output is small; we pull the needed columns
-into the driver and run the core once. For very large fleets, swap the
-``toPandas`` for an ``applyInPandas`` grouped by ``meter_id`` -- the core
-function is already per-meter and unchanged.
+Distributed per-meter V~I regression over the Silver interval window. The legacy
+Gold table has no explicit time-window column, so its semantics are one score per
+meter across the full Silver retention window (28 days at 8B-row scale). The job
+keeps each meter's bounded 28-day slice on executors via ``applyInPandas`` and
+never collects the fleet to the driver.
 """
 
 from __future__ import annotations
@@ -31,16 +29,67 @@ def run(
 ) -> None:
     from analytics.core.neutral_integrity import (
         DEFAULT_FAULT_THRESHOLD,
-        detect_neutral_integrity,
+        score_meter,
     )
     from analytics.jobs._common import get_or_create_spark, overwrite_table
 
     if threshold is None:
         threshold = DEFAULT_FAULT_THRESHOLD
     spark = get_or_create_spark("gold_neutral_integrity")
-    pdf = spark.table(silver_table).select("meter_id", "voltage_v_avg", "current_a_avg").toPandas()
-    gold = detect_neutral_integrity(pdf, threshold=threshold)
-    overwrite_table(spark.createDataFrame(gold), _GOLD_NEUTRAL_INTEGRITY)
+    silver = spark.table(silver_table).select("meter_id", "voltage_v_avg", "current_a_avg")
+
+    def _score_one(pdf):  # type: ignore[no-untyped-def]
+        import pandas as pd
+        from dataclasses import asdict
+
+        if pdf.empty:
+            return pd.DataFrame(columns=list(_NEUTRAL_SCORE_COLUMNS))
+        result = score_meter(
+            str(pdf["meter_id"].iloc[0]),
+            pdf["voltage_v_avg"],
+            pdf["current_a_avg"],
+            threshold=threshold,
+        )
+        return pd.DataFrame([asdict(result)])[list(_NEUTRAL_SCORE_COLUMNS)]
+
+    gold = silver.groupBy("meter_id").applyInPandas(_score_one, schema=_neutral_score_schema())
+    overwrite_table(gold, _GOLD_NEUTRAL_INTEGRITY)
+
+
+def _neutral_score_schema():  # type: ignore[no-untyped-def]
+    from pyspark.sql.types import (
+        BooleanType,
+        DoubleType,
+        LongType,
+        StringType,
+        StructField,
+        StructType,
+    )
+
+    return StructType(
+        [
+            StructField("meter_id", StringType()),
+            StructField("n_points", LongType()),
+            StructField("slope", DoubleType()),
+            StructField("intercept", DoubleType()),
+            StructField("r_squared", DoubleType()),
+            StructField("residual_cv", DoubleType()),
+            StructField("fault_score", DoubleType()),
+            StructField("is_suspect", BooleanType()),
+        ]
+    )
+
+
+_NEUTRAL_SCORE_COLUMNS = (
+    "meter_id",
+    "n_points",
+    "slope",
+    "intercept",
+    "r_squared",
+    "residual_cv",
+    "fault_score",
+    "is_suspect",
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

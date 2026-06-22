@@ -41,14 +41,17 @@
 # 12M-row 1-hour sample. They were uniformly r5d.2xlarge autoscale 2->8 (16->64 vCPU);
 # at 8B rows that is infeasible (build_silver's ~4 TB dedup shuffle and the gold
 # correlation alone would run many hours / spill-thrash). The single shape is replaced
-# by THREE preserved tiers, each SINGLE_USER + ON_DEMAND (no spot) on the storage-
+# by FIVE preserved tiers, each SINGLE_USER + ON_DEMAND (no spot) on the storage-
 # optimized i3 family (large local NVMe for shuffle/spill), differing only in size:
 #   * &batch_classic         MEDIUM  i3.2xlarge autoscale 4->16 (32->128 vCPU) --
-#                            every batch task EXCEPT the two heavy ones below, incl.
-#                            the gold groupBys/windows, train/score, and all six
-#                            standalone use-case jobs that scan the 8B-row silver.
+#                            every batch task EXCEPT the dedicated tiers below, incl.
+#                            train/score and standalone use-case jobs that scan silver.
 #   * &silver_classic        HEAVY   i3.4xlarge autoscale 8->16 (128->256 vCPU) --
 #                            build_silver only (the ~4 TB dedup shuffle = heaviest stage).
+#   * &gold_transformer_load_classic LARGE i3.4xlarge autoscale 6->16 (96->256 vCPU) --
+#                            full 28d / 8B-row native Spark groupBy transformer roll-up.
+#   * &gold_neutral_integrity_classic MEDIUM i3.2xlarge autoscale 4->16 (32->128 vCPU) --
+#                            full 28d scan but bounded per-meter applyInPandas scoring.
 #   * &gold_topology_classic HEAVY   i3.4xlarge autoscale 4->12 (64->192 vCPU) --
 #                            gold_grid_topology only (voltage-correlation matrices).
 # Each tier is one anchor reused per task with the task's own custom_tags, so the
@@ -118,6 +121,48 @@ variables:
         # ~2048 initial shuffle partitions => ~2 GB/partition pre-AQE for a ~4 TB
         # dedup shuffle; AQE (on by default in DBR 15.4) then coalesces/splits to
         # the advisory partition size at runtime.
+        spark.sql.shuffle.partitions: "2048"
+
+  # LARGE tier for gold_transformer_load -- full 28-day / ~8B-row distributed
+  # roll-up by (transformer_id, event_ts), with count-distinct meters and a
+  # transformer-level peak/rating aggregation. This is a genuine full-fleet
+  # shuffle, so it gets i3.4xlarge storage/cores comparable to build_silver but
+  # starts slightly lower because it avoids Silver's full-row parse/dedup stage.
+  classic_gold_transformer_load_cluster:
+    type: complex
+    description: "LARGE classic tier for gold_transformer_load (full 28d/8B Spark groupBy): i3.4xlarge, autoscale 6->16, SINGLE_USER, ON_DEMAND no spot."
+    default: &gold_transformer_load_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      node_type_id: "i3.4xlarge"
+      autoscale:
+        min_workers: 6
+        max_workers: 16
+      aws_attributes:
+        availability: ON_DEMAND
+      spark_conf:
+        spark.sql.shuffle.partitions: "2048"
+
+  # MEDIUM tier for gold_neutral_integrity -- its actual data window is the full
+  # Silver retention window (legacy output has no window column), but work is
+  # partitioned by meter and each pandas UDF sees only one meter's 28-day slice.
+  # Keep the default i3.2xlarge medium tier and raise shuffle partitions for the
+  # meter_id fan-out without allocating the heavier transformer/groupBy cluster.
+  classic_gold_neutral_integrity_cluster:
+    type: complex
+    description: "MEDIUM classic tier for gold_neutral_integrity (full 28d per-meter applyInPandas): i3.2xlarge, autoscale 4->16, SINGLE_USER, ON_DEMAND no spot."
+    default: &gold_neutral_integrity_classic
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      node_type_id: "i3.2xlarge"
+      autoscale:
+        min_workers: 4
+        max_workers: 16
+      aws_attributes:
+        availability: ON_DEMAND
+      spark_conf:
         spark.sql.shuffle.partitions: "2048"
 
   # HEAVY tier for gold_grid_topology -- the per-feeder voltage-correlation matrices.
@@ -299,7 +344,7 @@ targets:
                   component: build_silver
             - task_key: gold_neutral_integrity
               new_cluster:
-                <<: *batch_classic
+                <<: *gold_neutral_integrity_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
@@ -307,7 +352,7 @@ targets:
                   component: gold_neutral_integrity
             - task_key: gold_transformer_load
               new_cluster:
-                <<: *batch_classic
+                <<: *gold_transformer_load_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
@@ -435,7 +480,7 @@ targets:
           tasks:
             - task_key: gold_neutral_integrity
               new_cluster:
-                <<: *batch_classic
+                <<: *gold_neutral_integrity_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold
@@ -443,7 +488,7 @@ targets:
                   component: gold_neutral_integrity
             - task_key: gold_transformer_load
               new_cluster:
-                <<: *batch_classic
+                <<: *gold_transformer_load_classic
                 custom_tags:
                   project: smart-metering
                   layer: gold

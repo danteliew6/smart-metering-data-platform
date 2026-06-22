@@ -1,10 +1,9 @@
 """Gold job: gold_transformer_load (CONTRACT.md §5 use-case 2).
 
-Thin wrapper: pull the per-interval Silver columns needed for the topology
-roll-up into pandas and run :func:`analytics.core.transformer.aggregate_transformers`,
-which sums load per (transformer_id, event_ts) and flags overload + phase
-imbalance. ``current_phase`` is needed for the imbalance computation, so it is
-selected through to pandas.
+Distributed Spark roll-up of the full 28-day Silver interval fleet into one row
+per ``(transformer_id, event_ts)``. This job intentionally scans the full
+8B-row window and keeps aggregation on executors; it must not collect the fleet
+to the driver.
 """
 
 from __future__ import annotations
@@ -43,22 +42,83 @@ def run(
     from analytics.core.transformer import (
         DEFAULT_IMBALANCE_THRESHOLD,
         DEFAULT_OVERLOAD_FRACTION,
-        aggregate_transformers,
+        RATING_HEADROOM,
     )
     from analytics.jobs._common import get_or_create_spark, overwrite_table
+    from pyspark.sql import functions as F
 
     if overload_fraction is None:
         overload_fraction = DEFAULT_OVERLOAD_FRACTION
     if imbalance_threshold is None:
         imbalance_threshold = DEFAULT_IMBALANCE_THRESHOLD
     spark = get_or_create_spark("gold_transformer_load")
-    pdf = spark.table(silver_table).select(*_NEEDED_COLUMNS).toPandas()
-    gold = aggregate_transformers(
-        pdf,
-        overload_fraction=overload_fraction,
-        imbalance_threshold=imbalance_threshold,
+
+    silver = spark.table(silver_table).select(*_NEEDED_COLUMNS)
+    phase_values = F.expr("filter(current_phase, x -> x IS NOT NULL AND NOT isnan(x))")
+    enriched = (
+        silver.withColumn("_phase_values", phase_values)
+        .withColumn(
+            "_phase_mean",
+            F.expr(
+                "CASE WHEN size(_phase_values) > 0 "
+                "THEN aggregate(_phase_values, 0D, (acc, x) -> acc + double(x)) "
+                "/ size(_phase_values) ELSE 0D END"
+            ),
+        )
+        .withColumn(
+            "_imbalance",
+            F.expr(
+                "CASE WHEN size(_phase_values) < 2 OR _phase_mean <= 0D THEN 0D "
+                "ELSE aggregate(_phase_values, 0D, "
+                "(acc, x) -> greatest(acc, abs(double(x) - _phase_mean))) / _phase_mean END"
+            ),
+        )
     )
-    overwrite_table(spark.createDataFrame(gold), _GOLD_TRANSFORMER_LOAD)
+
+    rating = (
+        enriched.groupBy("transformer_id")
+        .agg((F.max("apparent_power_va") / F.lit(1000.0) * F.lit(RATING_HEADROOM)).alias("rating_kva"))
+    )
+    rolled = enriched.groupBy("transformer_id", "event_ts").agg(
+        F.first("feeder_id").alias("feeder_id"),
+        F.first("substation_id").alias("substation_id"),
+        F.first("region_id").alias("region_id"),
+        F.countDistinct("meter_id").alias("n_meters"),
+        F.sum("active_power_w").alias("total_active_power_w"),
+        F.sum("apparent_power_va").alias("total_apparent_power_va"),
+        F.max("_imbalance").alias("phase_imbalance_ratio"),
+    )
+    gold = (
+        rolled.join(rating, "transformer_id", "left")
+        .withColumn(
+            "load_factor",
+            F.when(
+                F.col("rating_kva") > F.lit(0.0),
+                (F.col("total_apparent_power_va") / F.lit(1000.0)) / F.col("rating_kva"),
+            ).otherwise(F.lit(0.0)),
+        )
+        .withColumn("is_overloaded", F.col("load_factor") >= F.lit(float(overload_fraction)))
+        .withColumn("phase_imbalance_pct", F.col("phase_imbalance_ratio") * F.lit(100.0))
+        .withColumn(
+            "is_imbalanced", F.col("phase_imbalance_ratio") >= F.lit(float(imbalance_threshold))
+        )
+        .select(
+            "transformer_id",
+            "feeder_id",
+            "substation_id",
+            "region_id",
+            "event_ts",
+            "n_meters",
+            "total_active_power_w",
+            "total_apparent_power_va",
+            "rating_kva",
+            "load_factor",
+            "is_overloaded",
+            "phase_imbalance_pct",
+            "is_imbalanced",
+        )
+    )
+    overwrite_table(gold, _GOLD_TRANSFORMER_LOAD)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
