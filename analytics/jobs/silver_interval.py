@@ -156,6 +156,82 @@ def build_silver(spark, bronze_table: str):  # type: ignore[no-untyped-def]
     return deduped.withColumn("event_ts", to_timestamp(col("event_ts")))
 
 
+def _meter_dim_spark_schema():  # type: ignore[no-untyped-def]
+    """Spark schema for silver_meter_dim, matching ``SILVER_METER_DIM_COLUMNS``.
+
+    Pinned explicitly so the distributed dim build (see :func:`build_meter_dim_spark`)
+    never round-trips through the driver. The types mirror exactly what
+    ``spark.createDataFrame`` previously inferred from the pandas result of
+    :func:`analytics.core.silver.build_meter_dim` -- the six topology columns are
+    str->string, ``install_date`` is pandas ``NaT`` (datetime64) -> timestamp, and
+    ``lat``/``lon`` are ``np.nan`` (float64) -> double -- so the written table
+    schema is byte-for-byte unchanged from the old toPandas path.
+    """
+    from pyspark.sql.types import (
+        DoubleType,
+        StringType,
+        StructField,
+        StructType,
+        TimestampType,
+    )
+
+    return StructType(
+        [
+            StructField("meter_id", StringType()),
+            StructField("device_type", StringType()),
+            StructField("region_id", StringType()),
+            StructField("substation_id", StringType()),
+            StructField("feeder_id", StringType()),
+            StructField("transformer_id", StringType()),
+            StructField("install_date", TimestampType()),
+            StructField("lat", DoubleType()),
+            StructField("lon", DoubleType()),
+        ]
+    )
+
+
+def build_meter_dim_spark(spark, silver_table: str):  # type: ignore[no-untyped-def]
+    """Return silver_meter_dim as a Spark DataFrame -- no full-dataset driver collect.
+
+    Distributed equivalent of :func:`analytics.core.silver.build_meter_dim`. The
+    old path collected the entire silver_interval table to the driver with
+    ``toPandas()`` to derive a one-row-per-meter dimension; at 8.064B rows that
+    exceeds ``spark.driver.maxResultSize`` (the 30 GiB ``collectAsArrowToPython``
+    failure). The dimension is the distinct meter topology (~1M rows), so the
+    dedup-to-one-row-per-meter runs in Spark and only the small result is written.
+
+    Topology is stable per meter (the generator assigns a fixed meter->grid
+    chain), so every silver row for a meter carries identical topology values;
+    ``dropDuplicates(["meter_id"])`` therefore yields the same per-meter values as
+    the core's stable-sort + ``keep="last"`` -- one representative row per meter --
+    while keeping the whole build distributed. ``install_date``/``lat``/``lon`` are
+    not in the message contract, so they are emitted as typed nulls exactly as the
+    core does (the app/topology layer enriches them later).
+    """
+    from pyspark.sql.functions import lit
+    from pyspark.sql.types import DoubleType, TimestampType
+
+    from analytics.core.silver import SILVER_METER_DIM_COLUMNS
+
+    topology_keys = [
+        "meter_id",
+        "device_type",
+        "region_id",
+        "substation_id",
+        "feeder_id",
+        "transformer_id",
+    ]
+    dim = (
+        spark.table(silver_table)
+        .select(*topology_keys)
+        .dropDuplicates(["meter_id"])
+        .withColumn("install_date", lit(None).cast(TimestampType()))
+        .withColumn("lat", lit(None).cast(DoubleType()))
+        .withColumn("lon", lit(None).cast(DoubleType()))
+    )
+    return dim.select(*SILVER_METER_DIM_COLUMNS)
+
+
 def build_silver_pandas(raw_payloads: list[str]) -> pd.DataFrame:
     """Local/test path: full Silver transform on a list of raw payloads.
 
@@ -193,18 +269,58 @@ def dedup_by_ingest_order(
     return deduped
 
 
+def meter_dim_by_distinct(silver_interval: pd.DataFrame) -> pd.DataFrame:
+    """Spark-free reference for the dedup in :func:`build_meter_dim_spark`.
+
+    Mirrors the distributed ``select(topology) -> dropDuplicates(["meter_id"])``
+    path in pandas so the dim build can be unit-tested without a SparkSession
+    (this prototype's test env has no local Spark). Lets us prove that picking
+    one row per meter -- rather than the core's stable-sort + ``keep="last"`` --
+    yields the SAME dimension, because the generator assigns a stable
+    meter->grid chain so every silver row for a meter carries identical topology
+    values. ``install_date``/``lat``/``lon`` are emitted as the same typed nulls
+    the core uses.
+    """
+    import numpy as np
+    import pandas as pd
+
+    from analytics.core.silver import SILVER_METER_DIM_COLUMNS
+
+    if silver_interval.empty:
+        return pd.DataFrame(columns=list(SILVER_METER_DIM_COLUMNS))
+    topology_keys = [
+        "meter_id",
+        "device_type",
+        "region_id",
+        "substation_id",
+        "feeder_id",
+        "transformer_id",
+    ]
+    dim = (
+        silver_interval[topology_keys]
+        .drop_duplicates(subset=["meter_id"])
+        .reset_index(drop=True)
+    )
+    dim["install_date"] = pd.NaT
+    dim["lat"] = np.nan
+    dim["lon"] = np.nan
+    return dim[list(SILVER_METER_DIM_COLUMNS)]
+
+
 def run(bronze_table: str = _BRONZE_METER_RAW) -> None:
     """Build and write silver_interval and silver_meter_dim."""
-    from analytics.core.silver import build_meter_dim
     from analytics.jobs._common import get_or_create_spark, overwrite_table
 
     spark = get_or_create_spark("silver_interval_build")
     silver = build_silver(spark, bronze_table)
     overwrite_table(silver, _SILVER_INTERVAL)
 
-    # Meter dimension derived from the (small) distinct topology of the stream.
-    dim_pdf = build_meter_dim(spark.table(_SILVER_INTERVAL).toPandas())
-    dim_sdf = spark.createDataFrame(dim_pdf)
+    # Meter dimension: the (small) distinct meter topology, deduped to one row
+    # per meter ENTIRELY in Spark (see build_meter_dim_spark). The driver never
+    # collects the full silver_interval -- at 8.064B rows the old
+    # `build_meter_dim(spark.table(...).toPandas())` blew the 30 GiB driver
+    # result limit (collectAsArrowToPython). Only the ~1M-row dim is written.
+    dim_sdf = build_meter_dim_spark(spark, _SILVER_INTERVAL)
     overwrite_table(dim_sdf, _SILVER_METER_DIM)
 
 
