@@ -54,11 +54,13 @@ print(f"analytics import root: {_files_root}")
 from analytics.jobs.cost_snapshot import main
 
 dbutils.widgets.text("target_date", "")
+dbutils.widgets.text("lookback_days", "")
 dbutils.widgets.text("project", "")
 dbutils.widgets.text("target_table", "")
 
 _param_map = [
     ("--target-date", "target_date"),
+    ("--lookback-days", "lookback_days"),
     ("--project", "project"),
     ("--target-table", "target_table"),
 ]

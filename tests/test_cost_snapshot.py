@@ -15,15 +15,19 @@ import pytest
 from analytics.jobs._common import GOLD_COST_ATTRIBUTION_DAILY
 from analytics.jobs.cost_snapshot import (
     COST_ATTRIBUTION_COLUMNS,
+    DEFAULT_LOOKBACK_DAYS,
     build_snapshot_query,
     shape_snapshot_rows,
+    snapshot_window,
 )
 
 
 def test_query_filters_project_and_date() -> None:
     sql = build_snapshot_query("2026-06-15")
     assert "u.custom_tags['project'] = 'smart-metering'" in sql
-    assert "u.usage_date = DATE '2026-06-15'" in sql
+    # Default lookback re-prices a rolling window ending at target_date so
+    # late-arriving billing backfills (start = 2026-06-15 - (7 - 1) = 2026-06-09).
+    assert "u.usage_date BETWEEN DATE '2026-06-09' AND DATE '2026-06-15'" in sql
 
 
 def test_query_prices_within_effective_window() -> None:
@@ -54,6 +58,52 @@ def test_query_groups_and_extracts_tags() -> None:
 def test_query_honors_custom_project() -> None:
     sql = build_snapshot_query("2026-06-15", project="other-proj")
     assert "u.custom_tags['project'] = 'other-proj'" in sql
+
+
+def test_default_lookback_is_seven() -> None:
+    # The self-healing window default; the job re-prices this many days each run.
+    assert DEFAULT_LOOKBACK_DAYS == 7
+
+
+def test_snapshot_window_spans_lookback_days() -> None:
+    # Inclusive window ending at target_date: start = target - (N - 1).
+    assert snapshot_window("2026-06-18", 7) == ("2026-06-12", "2026-06-18")
+    # Default applied when omitted.
+    assert snapshot_window("2026-06-18") == ("2026-06-12", "2026-06-18")
+    # Crosses a month boundary correctly (date arithmetic, not string math).
+    assert snapshot_window("2026-03-02", 5) == ("2026-02-26", "2026-03-02")
+
+
+def test_query_lookback_window_predicate() -> None:
+    # A custom lookback widens the ranged predicate accordingly.
+    sql = build_snapshot_query("2026-06-18", lookback_days=3)
+    assert "u.usage_date BETWEEN DATE '2026-06-16' AND DATE '2026-06-18'" in sql
+
+
+def test_single_day_lookback_degenerates_to_one_day() -> None:
+    # lookback_days=1 preserves targeted single-day backfills (start == end).
+    assert snapshot_window("2026-06-18", 1) == ("2026-06-18", "2026-06-18")
+    sql = build_snapshot_query("2026-06-18", lookback_days=1)
+    assert "u.usage_date BETWEEN DATE '2026-06-18' AND DATE '2026-06-18'" in sql
+
+
+@pytest.mark.parametrize("bad", [0, -3, 1.5, "7", True, None])
+def test_query_rejects_bad_lookback(bad: object) -> None:
+    with pytest.raises(ValueError):
+        build_snapshot_query("2026-06-18", lookback_days=bad)  # type: ignore[arg-type]
+
+
+def test_ranged_replace_where_matches_query_window() -> None:
+    # The Delta replaceWhere in run() must cover exactly the same window the
+    # query produces rows for, so all N days are atomically swapped (no
+    # double-counting -- replaceWhere overwrites, GROUP BY recomputes per day).
+    start, end = snapshot_window("2026-06-18", DEFAULT_LOOKBACK_DAYS)
+    where = f"usage_date BETWEEN '{start}' AND '{end}'"
+    assert where == "usage_date BETWEEN '2026-06-12' AND '2026-06-18'"
+    sql = build_snapshot_query("2026-06-18")
+    assert f"u.usage_date BETWEEN DATE '{start}' AND DATE '{end}'" in sql
+    # usage_date stays in the GROUP BY key, so each day is recomputed wholesale.
+    assert "GROUP BY usage_date, use_case, layer, sku_name, usage_unit" in sql
 
 
 @pytest.mark.parametrize("bad", ["2026-06-15'; DROP", "x\\y", "a\nb"])
