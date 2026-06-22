@@ -9,10 +9,20 @@ from __future__ import annotations
 
 import json
 
-from analytics.core.silver import SILVER_INTERVAL_COLUMNS, parse_payloads
+from analytics.core.silver import (
+    SILVER_INTERVAL_COLUMNS,
+    SILVER_METER_DIM_COLUMNS,
+    build_meter_dim,
+    build_silver_interval,
+    parse_payloads,
+)
 from analytics.core.topology import GOLD_GRID_TOPOLOGY_COLUMNS
 from analytics.jobs.gold_grid_topology import map_topology_by_feeder
-from analytics.jobs.silver_interval import build_silver_pandas, dedup_by_ingest_order
+from analytics.jobs.silver_interval import (
+    build_silver_pandas,
+    dedup_by_ingest_order,
+    meter_dim_by_distinct,
+)
 from tests.fixtures_analytics import shared_transformer_intervals, to_frame
 from tests.test_silver import VALID_MSG
 
@@ -68,6 +78,44 @@ def test_dedup_by_ingest_order_is_independent_of_row_position() -> None:
     )
     assert len(deduped) == 1
     assert deduped.iloc[0]["active_power_w"] == -111.0
+
+
+def test_meter_dim_by_distinct_matches_core_build_meter_dim() -> None:
+    # The Silver job builds silver_meter_dim distributively with
+    # `select(topology).dropDuplicates(["meter_id"])` (build_meter_dim_spark)
+    # instead of collecting the whole silver_interval to the driver via toPandas
+    # -- the 8B-row driver-result-size failure. That refactor is only correct if
+    # picking ONE row per meter equals the core's stable-sort + keep="last"
+    # dimension. Topology is stable per meter, so they must match exactly.
+    # meter_dim_by_distinct is the Spark-free mirror of the distributed dedup.
+    import pandas as pd
+
+    m2 = json.loads(json.dumps(VALID_MSG))
+    m2["meter_id"] = "MTR-000000999"
+    m2["transformer_id"] = "TX-0010"
+    # Duplicate rows for MTR-000000123 (the dedup must collapse them to one).
+    silver = build_silver_interval(
+        [json.dumps(VALID_MSG), json.dumps(VALID_MSG), json.dumps(m2)]
+    )
+
+    distinct = meter_dim_by_distinct(silver)
+    core = build_meter_dim(silver)
+
+    assert list(distinct.columns) == list(SILVER_METER_DIM_COLUMNS)
+    # One row per meter, identical topology values to the contract reference.
+    sort_key = ["meter_id"]
+    pd.testing.assert_frame_equal(
+        distinct.sort_values(sort_key).reset_index(drop=True),
+        core.sort_values(sort_key).reset_index(drop=True),
+    )
+
+
+def test_meter_dim_by_distinct_empty() -> None:
+    import pandas as pd
+
+    out = meter_dim_by_distinct(pd.DataFrame(columns=list(SILVER_INTERVAL_COLUMNS)))
+    assert list(out.columns) == list(SILVER_METER_DIM_COLUMNS)
+    assert out.empty
 
 
 def test_map_topology_by_feeder_namespaces_clusters() -> None:
