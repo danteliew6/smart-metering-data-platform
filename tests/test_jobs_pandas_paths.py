@@ -241,6 +241,7 @@ def test_gold_transformer_load_job_has_no_fleet_collect() -> None:
     source = inspect.getsource(job.run)
     assert ".toPandas(" not in source
     assert ".collect(" not in source
+    assert ".toLocalIterator(" not in source
     assert "collectAsArrow" not in source
     assert ".groupBy(\"transformer_id\", \"event_ts\")" in source
     assert "overwrite_table(gold" in source
@@ -280,6 +281,7 @@ def test_gold_neutral_integrity_job_uses_per_meter_apply_in_pandas() -> None:
     source = inspect.getsource(job.run)
     assert ".toPandas(" not in source
     assert ".collect(" not in source
+    assert ".toLocalIterator(" not in source
     assert "collectAsArrow" not in source
     assert ".groupBy(\"meter_id\").applyInPandas" in source
 
