@@ -337,15 +337,18 @@ def run_distributed_generation(dist_config: DistributedGeneratorConfig) -> None:
 
     Writes NDJSON files to the landing volume path matching the contract the
     existing bronze_ingest Auto Loader expects. Each output partition becomes
-    one or more part-*.json files in the landing directory.
+    one or more part-*.txt files in the landing directory.
     """
     spark = SparkSession.builder.appName("smart_metering_distributed_generator").getOrCreate()
 
     output_df = build_generation_dataframe(spark, dist_config)
 
-    # Write as text (one JSON object per line) to the landing volume
+    # Write as text (one JSON object per line) to the landing volume.
     # Mode "overwrite" clears the landing dir before writing (prevents mixing
-    # old/new runs). For append semantics, switch to "append" mode.
+    # old/new runs). CRITICAL: this overwrites the shared landing volume, so
+    # ensure bronze_ingest is stopped and the landing dir is backed up/cleared
+    # before running a full 8B-row generation. For incremental runs, switch to
+    # "append" mode.
     # The format is "text" so each row (the json_message string) becomes one line.
     output_df.write.mode("overwrite").text(dist_config.output_path)
 

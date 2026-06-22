@@ -61,9 +61,11 @@ resources:
             # Spark config tuning for UDF-heavy + write-heavy workload
             spark_conf:
               # Increase driver memory for topology broadcast (~hundreds of MB for 1M meters)
-              spark.driver.memory: "24g"
+              # Set to 20g to fit within i3.xlarge's 24472 MB driver memory limit
+              spark.driver.memory: "20g"
               # Executor memory: leave headroom for off-heap (local NVMe shuffle)
-              spark.executor.memory: "48g"
+              # Set to 40g to fit within i3.2xlarge's 44632 MB executor memory limit
+              spark.executor.memory: "40g"
               # Parallelism: align with num_partitions
               spark.sql.shuffle.partitions: "256"
               # Write parallelism: one file per partition (256 part-*.txt files)
