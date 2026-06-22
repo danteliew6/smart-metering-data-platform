@@ -1,0 +1,390 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CLASSIC <-> SERVERLESS COMPUTE TOGGLE for the BATCH jobs
+# ─────────────────────────────────────────────────────────────────────────────
+# This single file is the whole toggle. It is auto-included via the
+# `resources/*.yml` glob in databricks.yml, and it merges two target overlays
+# onto the base job definitions in the other resources/*.yml files.
+#
+# WHY A TWO-TARGET TOGGLE (and not one `--var compute_mode=...` flip)
+# -------------------------------------------------------------------
+# A task runs on SERVERLESS jobs compute precisely when it carries NO `new_cluster`
+# (and no existing_cluster_id / job_cluster_key) -- there is no positive
+# "serverless: true" field. So flipping a task classic<->serverless means making
+# the whole `new_cluster:` BLOCK appear or disappear. DAB has no conditionals, and
+# a scalar variable cannot add or remove a YAML key: empirically, overriding a
+# complex variable or a task field to `null` is IGNORED (the original value is
+# kept), so `new_cluster: ${var.compute_mode == 'serverless' ? ... }` is not
+# expressible. DAB can only ADD/OVERRIDE keys in a target overlay, never DELETE
+# them. Therefore the base job files are SERVERLESS (no `new_cluster` on batch
+# tasks) and the CLASSIC mode is an ADDITIVE target overlay that re-attaches each
+# batch task's preserved `new_cluster` (+ ML `libraries`). The serverless mode is
+# likewise a small additive overlay that attaches a serverless `environment` to the
+# ML tasks (so scikit-learn / mlflow are present without cluster libraries).
+#
+# THE KNOB (single switch, no per-job hand-editing):
+#   * serverless (DEFAULT):   databricks bundle deploy -t dev
+#   * classic (on record):    databricks bundle deploy -t dev_classic
+# `var.compute_mode` is bound per target (serverless | classic) and stamped onto
+# every toggled job's tags so the active mode is visible on the deployed job and in
+# system.billing.usage.custom_tags.
+#
+# WHAT TOGGLES (batch) vs WHAT STAYS CLASSIC (streaming/generator) vs ALWAYS
+# SERVERLESS (cost_snapshot): see the classification table in the PR description and
+# the per-file comments. Streaming jobs (bronze Auto Loader ingest, streaming_silver,
+# transformer_agg_stream, peak_detection_actual) and the driver-bound generator keep
+# their fixed-size classic clusters in their own resource files and are NOT touched
+# by either overlay below. cost_snapshot is already serverless and has no classic
+# spec, so it is not in the classic overlay either.
+#
+# CLASSIC SIZING ON RECORD: every batch task's classic cluster was r5d.2xlarge,
+# autoscale 2->8, SINGLE_USER, SPOT_WITH_FALLBACK + on-demand driver -- an identical
+# SHAPE across all batch tasks, differing only in per-use_case custom_tags (and ML
+# libraries). That shape is preserved once as the `&batch_classic` anchor below and
+# re-applied per task with its own custom_tags, so the classic sizing is preserved
+# in-repo (not only in git history) and switching back is instant.
+
+variables:
+  # The documented toggle knob. Bound to `serverless` by the default `dev` target
+  # and to `classic` by `dev_classic` (below). Surfaced as a job tag on every
+  # toggled job so the deployed mode is self-describing.
+  compute_mode:
+    description: "Batch compute mode: serverless (default) | classic. Switched via deploy target (dev | dev_classic)."
+    default: serverless
+
+  # The PRESERVED classic batch cluster shape (the on-record sizing). One shape for
+  # every batch task; per-task custom_tags are layered on at each use site so
+  # per-use_case cost attribution (system.billing.usage.custom_tags) stays at full
+  # fidelity in classic mode. Held in a complex variable purely so the &batch_classic
+  # YAML anchor lives in a valid position and is reused below.
+  classic_batch_cluster:
+    type: complex
+    description: "On-record classic batch cluster shape (r5d.2xlarge, autoscale 2->8, SINGLE_USER, on-demand driver)."
+    default: &batch_classic
+      # Dedicated single-user so the cluster has Unity Catalog enabled (UC tables +
+      # /Volumes) and full Python / mapInPandas / applyInPandas / toPandas support.
+      data_security_mode: SINGLE_USER
+      single_user_name: ${workspace.current_user.userName}
+      spark_version: "15.4.x-scala2.12"
+      # Memory-optimized r5d (NVMe local disk for shuffle/spill); batch CAN autoscale
+      # (unlike the fixed-size streaming clusters), so 2->8 workers with load.
+      node_type_id: "r5d.2xlarge"
+      autoscale:
+        min_workers: 2
+        max_workers: 8
+      # Pin the DRIVER on-demand (first_on_demand: 1) so a reclaimed spot driver can't
+      # kill the run mid-flight; workers stay SPOT_WITH_FALLBACK for cost.
+      aws_attributes:
+        availability: SPOT_WITH_FALLBACK
+        first_on_demand: 1
+
+  # ML cluster libraries (classic only -- on serverless these come from the
+  # `environment` below, not cluster libraries). scikit-learn = the model; mlflow =
+  # logging + UC Model Registry. numpy/pandas ship with DBR 15.4.
+  ml_libraries:
+    type: complex
+    description: "Classic-mode PyPI cluster libraries for the EV/PV ML tasks."
+    default: &ml_libraries
+      - pypi:
+          package: "scikit-learn>=1.3"
+      - pypi:
+          package: "mlflow>=2.11"
+
+  # Serverless environment spec for the ML tasks (replaces classic cluster libraries
+  # on serverless notebook tasks, which cannot attach cluster libraries).
+  ml_serverless_env:
+    type: complex
+    description: "Serverless environment (scikit-learn + mlflow) for the EV/PV ML tasks."
+    default: &ml_serverless_env
+      client: "3"
+      dependencies:
+        - "scikit-learn>=1.3"
+        - "mlflow>=2.11"
+
+targets:
+  # ───────────────────────────────────────────────────────────────────────────
+  # SERVERLESS (DEFAULT). `dev` is declared (and made default) in databricks.yml;
+  # this block MERGES onto it. Batch tasks are already cluster-less in the base
+  # files, so the only thing serverless mode needs is to give the ML notebook tasks
+  # their scikit-learn / mlflow via a serverless `environment` (cluster `libraries`
+  # do not apply to serverless). Non-ML batch tasks need nothing extra: the
+  # serverless base environment already provides numpy / pandas / pyspark.
+  #
+  # COST ATTRIBUTION ON SERVERLESS: serverless job usage exposes only JOB-LEVEL tags
+  # in system.billing.usage.custom_tags (NOT per-task). For SINGLE-use_case jobs
+  # (site_forecast, transformer_forecast_agg, peak_detection_predicted,
+  # neutral_windows, health_transformer_overload, pv_detection -- both its tasks are
+  # use_case `pv_detection`) the job-level tags already equal the use_case, so
+  # per-use_case attribution is preserved (same as the already-serverless
+  # cost_snapshot). For the MULTI-use_case medallion + e2e jobs, serverless collapses
+  # the 5-7 distinct use_cases to ONE job-level bucket -- so to keep per-use_case
+  # attribution there you must run them in classic mode (-t dev_classic) OR attach a
+  # per-use_case budget policy (budget_policy_id) per job. This is the documented
+  # trade-off; see the PR description.
+  dev:
+    variables:
+      compute_mode: serverless
+    resources:
+      jobs:
+        smart_metering_medallion_analytics:
+          tags:
+            compute_mode: serverless
+          environments:
+            - environment_key: ml_serverless
+              spec: *ml_serverless_env
+          tasks:
+            - task_key: train_ev_pv
+              environment_key: ml_serverless
+            - task_key: score_ev_pv
+              environment_key: ml_serverless
+        smart_metering_site_forecast:
+          tags:
+            compute_mode: serverless
+        smart_metering_transformer_forecast_agg:
+          tags:
+            compute_mode: serverless
+        smart_metering_peak_detection_predicted:
+          tags:
+            compute_mode: serverless
+        smart_metering_neutral_windows:
+          tags:
+            compute_mode: serverless
+        smart_metering_health_transformer_overload:
+          tags:
+            compute_mode: serverless
+        smart_metering_pv_detection:
+          tags:
+            compute_mode: serverless
+          environments:
+            - environment_key: ml_serverless
+              spec: *ml_serverless_env
+          tasks:
+            - task_key: train_pv
+              environment_key: ml_serverless
+            - task_key: score_pv
+              environment_key: ml_serverless
+        smart_metering_e2e_pipeline:
+          tags:
+            compute_mode: serverless
+          environments:
+            - environment_key: ml_serverless
+              spec: *ml_serverless_env
+          tasks:
+            - task_key: train_ev_pv
+              environment_key: ml_serverless
+            - task_key: score_ev_pv
+              environment_key: ml_serverless
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # CLASSIC (on-record sizing, instant switch-back). Additive overlay that re-attaches
+  # the preserved `&batch_classic` cluster (+ per-task custom_tags) to every batch
+  # task, and the ML `libraries` to the EV/PV training/scoring tasks. Inherits the
+  # workspace/profile from `dev` is NOT automatic across targets, so it restates the
+  # workspace block (kept identical to dev in databricks.yml).
+  dev_classic:
+    mode: development
+    default: false
+    workspace:
+      profile: fevm-dante-classic-stable
+      host: https://fevm-dante-classic-stable.cloud.databricks.com
+    variables:
+      compute_mode: classic
+    resources:
+      jobs:
+        smart_metering_medallion_analytics:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: build_silver
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: silver
+                  use_case: _silver_etl
+                  component: build_silver
+            - task_key: gold_neutral_integrity
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: neutral_integrity
+                  component: gold_neutral_integrity
+            - task_key: gold_transformer_load
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: transformer_aggregation
+                  component: gold_transformer_load
+            - task_key: gold_ev_pv_detection
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: ev_pv_detection
+                  component: gold_ev_pv_detection
+            - task_key: gold_grid_topology
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: grid_topology_mapping
+                  component: gold_grid_topology
+            - task_key: train_ev_pv
+              libraries: *ml_libraries
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: ev_pv_detection
+                  component: train_ev_pv
+            - task_key: score_ev_pv
+              libraries: *ml_libraries
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: ev_pv_detection
+                  component: score_ev_pv
+        smart_metering_site_forecast:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: score_site_forecast
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: site_forecast
+                  component: score_site_forecast
+        smart_metering_transformer_forecast_agg:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: transformer_forecast_agg
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: transformer_forecast_agg
+                  component: transformer_forecast_agg
+        smart_metering_peak_detection_predicted:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: peak_detection_predicted
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: peak_detection_predicted
+                  component: peak_detection_predicted
+        smart_metering_neutral_windows:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: neutral_windows
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: neutral_integrity_windows
+                  component: neutral_windows
+        smart_metering_health_transformer_overload:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: health_transformer_overload
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: health_transformer_overload
+                  component: health_transformer_overload
+        smart_metering_pv_detection:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: train_pv
+              libraries: *ml_libraries
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: pv_detection
+                  component: train_pv
+            - task_key: score_pv
+              libraries: *ml_libraries
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: pv_detection
+                  component: score_pv
+        smart_metering_e2e_pipeline:
+          tags:
+            compute_mode: classic
+          tasks:
+            - task_key: gold_neutral_integrity
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: neutral_integrity
+                  component: gold_neutral_integrity
+            - task_key: gold_transformer_load
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: transformer_aggregation
+                  component: gold_transformer_load
+            - task_key: gold_ev_pv_detection
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: ev_pv_detection
+                  component: gold_ev_pv_detection
+            - task_key: gold_grid_topology
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: gold
+                  use_case: grid_topology_mapping
+                  component: gold_grid_topology
+            - task_key: train_ev_pv
+              libraries: *ml_libraries
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: ev_pv_detection
+                  component: train_ev_pv
+            - task_key: score_ev_pv
+              libraries: *ml_libraries
+              new_cluster:
+                <<: *batch_classic
+                custom_tags:
+                  project: smart-metering
+                  layer: ml
+                  use_case: ev_pv_detection
+                  component: score_ev_pv

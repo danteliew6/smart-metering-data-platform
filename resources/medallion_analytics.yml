@@ -5,21 +5,25 @@
 # parallel) plus the ML pipeline: train_ev_pv (registers the supervised EV/PV
 # classifier to UC) -> score_ev_pv (batch inference -> gold_ev_pv_predictions).
 #
-# COMPUTE (Option C): these batch tasks run on CLASSIC task-scoped new_clusters,
-# NOT serverless. Serverless was evaluated but reverted: this is a single
-# multi-task job, and serverless job usage in this workspace exposes no per-task
-# identity (usage_metadata.notebook_path / run_name / task key are NULL for job
-# usage), so serverless could only attribute these 7 tasks at job granularity.
-# Classic task-scoped clusters each carry their own custom_tags, which is what
-# makes PER-USE_CASE cost attribution work (system.billing.usage.custom_tags) at
-# full fidelity. (cost_snapshot is single-use_case so it stays serverless;
-# stream_silver stays classic + fixed-size; see the other resources/*.yml.)
+# COMPUTE (classic <-> serverless TOGGLE -- see resources/_compute_toggle.yml):
+# all 7 tasks here are BATCH, so they are compute-toggled. In the DEFAULT
+# `serverless` mode (-t dev) every task below runs on SERVERLESS jobs compute
+# (no new_cluster); the two ML tasks (train_ev_pv / score_ev_pv) get scikit-learn
+# + mlflow from a serverless `environment` attached by the dev overlay. In
+# `classic` mode (-t dev_classic) the toggle re-attaches each task's preserved
+# r5d.2xlarge autoscaling (2->8) task-scoped new_cluster -- carrying its OWN
+# custom_tags -- and the ML cluster libraries.
 #
-# COST ATTRIBUTION (see ../cost_attribution/README.md): every task runs on its
-# OWN task-scoped new_cluster carrying custom_tags so system.billing.usage can be
-# sliced per use_case. The four Gold tasks deliberately do NOT share a job_cluster
-# -- a shared cluster pools DBUs across use-cases and makes per-use_case billing
-# impossible. Tag taxonomy on every cluster:
+# COST ATTRIBUTION (see ../cost_attribution/README.md): in CLASSIC mode every task
+# runs on its OWN task-scoped new_cluster carrying custom_tags, so
+# system.billing.usage can be sliced per use_case at full fidelity. The four Gold
+# tasks deliberately do NOT share a job_cluster -- a shared cluster pools DBUs
+# across use-cases and makes per-use_case billing impossible. In SERVERLESS mode
+# this is a MULTI-use_case job, and serverless job usage exposes only JOB-LEVEL
+# tags (per-task identity is NULL), so the 5 distinct use_cases here collapse to
+# one job-level bucket -- run classic, or attach a per-use_case budget policy, when
+# you need per-use_case serverless attribution (documented in _compute_toggle.yml).
+# Tag taxonomy on every classic cluster:
 #   project: smart-metering  (constant isolation filter)
 #   layer:   silver|gold|ml
 #   use_case:<canonical key — the per-use_case cost-attribution tag>
@@ -28,48 +32,17 @@ resources:
   jobs:
     smart_metering_medallion_analytics:
       name: "[${bundle.target}] smart-metering medallion analytics (silver + gold)"
-      # Coarse job-level fallback tag (cluster-level tags carry the detail).
+      # Coarse job-level fallback tag (classic cluster-level tags carry the detail;
+      # the compute_mode tag is added per target by _compute_toggle.yml).
       tags:
         project: smart-metering
       tasks:
         # Silver: parse/type/dedup bronze_meter_raw -> silver_interval + dim.
+        # notebook_task: the notebook reads its widgets, adds the bundle-synced files
+        # root to sys.path, and calls analytics.jobs.silver_interval.main() -- so the
+        # `analytics` package is imported straight from the synced workspace files (no
+        # project wheel). Compute (serverless | classic) is set by _compute_toggle.yml.
         - task_key: build_silver
-          new_cluster:
-            # UC access mode: dedicated single-user so this cluster has Unity Catalog
-            # enabled (UC tables + /Volumes) and full Python/mapInPandas/toPandas support.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            # Sized for the 1M-meter (~12M-row bounded) batch: memory-optimized
-            # r5d (NVMe local disk for shuffle/spill) for build_silver's
-            # mapInPandas + window dedup, and the Gold/ML tasks that collect up to
-            # ~12M rows via toPandas to the driver. Batch CAN autoscale (unlike the
-            # fixed-size streaming upsert), so scale 2->8 workers with load. Same
-            # cluster shape on every task below (custom_tags differ per use_case).
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: silver
-              use_case: _silver_etl
-              component: build_silver
-          # notebook_task (was python_wheel_task): the notebook reads its widgets,
-          # adds the bundle-synced files root to sys.path, and calls
-          # analytics.jobs.silver_interval.main() -- so the `analytics` package is
-          # imported straight from the synced workspace files (no project wheel),
-          # and any exception surfaces in the notebook cell (inspectable in the
-          # workspace UI). Every task below follows the same pattern; the old CLI
-          # flags map 1:1 onto base_parameters that the notebook reads via
-          # dbutils.widgets and reassembles into the module's argv.
           notebook_task:
             notebook_path: ../notebooks/silver_interval.py
             base_parameters:
@@ -79,27 +52,6 @@ resources:
         - task_key: gold_neutral_integrity
           depends_on:
             - task_key: build_silver
-          new_cluster:
-            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: gold
-              use_case: neutral_integrity
-              component: gold_neutral_integrity
           notebook_task:
             notebook_path: ../notebooks/gold_neutral_integrity.py
             base_parameters:
@@ -111,27 +63,6 @@ resources:
         - task_key: gold_transformer_load
           depends_on:
             - task_key: build_silver
-          new_cluster:
-            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: gold
-              use_case: transformer_aggregation
-              component: gold_transformer_load
           notebook_task:
             notebook_path: ../notebooks/gold_transformer_load.py
             base_parameters:
@@ -141,27 +72,6 @@ resources:
         - task_key: gold_ev_pv_detection
           depends_on:
             - task_key: build_silver
-          new_cluster:
-            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: gold
-              use_case: ev_pv_detection
-              component: gold_ev_pv_detection
           notebook_task:
             notebook_path: ../notebooks/gold_ev_pv_detection.py
             base_parameters:
@@ -171,27 +81,6 @@ resources:
         - task_key: gold_grid_topology
           depends_on:
             - task_key: build_silver
-          new_cluster:
-            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: gold
-              use_case: grid_topology_mapping
-              component: gold_grid_topology
           notebook_task:
             notebook_path: ../notebooks/gold_grid_topology.py
             base_parameters:
@@ -205,40 +94,13 @@ resources:
 
         # ML: train the supervised EV/PV classifier on Silver (device_type is
         # free ground-truth) and register it to the UC Model Registry.
+        # ML deps (scikit-learn + mlflow): serverless mode attaches them via a
+        # serverless `environment`; classic mode attaches them as PyPI cluster
+        # `libraries` -- both wired in resources/_compute_toggle.yml. numpy/pandas
+        # ship with DBR 15.4 and the serverless base environment.
         - task_key: train_ev_pv
           depends_on:
             - task_key: build_silver
-          # On classic, the ML extras (scikit-learn for the model, mlflow for
-          # logging + UC Model Registry) are attached as PyPI cluster libraries --
-          # cleaner than a notebook %pip cell for classic compute; numpy/pandas
-          # ship with DBR 15.4. No project wheel: `analytics` is imported from the
-          # synced bundle files (sys.path bootstrap in the notebook).
-          libraries:
-            - pypi:
-                package: "scikit-learn>=1.3"
-            - pypi:
-                package: "mlflow>=2.11"
-          new_cluster:
-            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: ml
-              use_case: ev_pv_detection
-              component: train_ev_pv
           notebook_task:
             notebook_path: ../notebooks/train_ev_pv.py
             base_parameters:
@@ -252,34 +114,6 @@ resources:
             # this scores, and build_silver produces the silver_interval it reads
             # (a direct dependency, not just transitive through train_ev_pv).
             - task_key: train_ev_pv
-          # scikit-learn + mlflow as PyPI cluster libraries to load + run the
-          # registered model (same rationale as train_ev_pv).
-          libraries:
-            - pypi:
-                package: "scikit-learn>=1.3"
-            - pypi:
-                package: "mlflow>=2.11"
-          new_cluster:
-            # Same sized r5d.2xlarge autoscaling (2->8) cluster as build_silver.
-            data_security_mode: SINGLE_USER
-            single_user_name: ${workspace.current_user.userName}
-            spark_version: "15.4.x-scala2.12"
-            node_type_id: "r5d.2xlarge"
-            autoscale:
-              min_workers: 2
-              max_workers: 8
-            # Reliability: pin the DRIVER to an on-demand instance so cloud
-            # spot-reclamation of the driver can no longer kill the run.
-            # first_on_demand: 1 makes the FIRST node (the driver) on-demand;
-            # the remaining workers stay spot-with-fallback (cost-efficient).
-            aws_attributes:
-              availability: SPOT_WITH_FALLBACK
-              first_on_demand: 1
-            custom_tags:
-              project: smart-metering
-              layer: ml
-              use_case: ev_pv_detection
-              component: score_ev_pv
           notebook_task:
             notebook_path: ../notebooks/score_ev_pv.py
             base_parameters:
