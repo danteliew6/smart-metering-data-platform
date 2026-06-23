@@ -1,0 +1,711 @@
+{
+  "datasets": [
+    {
+      "name": "per_execution",
+      "displayName": "Per-execution cost (smart-metering)",
+      "queryLines": [
+        "WITH sm_jobs AS (\n",
+        "  SELECT job_id, MAX_BY(name, change_time) AS job_name\n",
+        "  FROM system.lakeflow.jobs\n",
+        "  WHERE name ILIKE '%smart-metering%'\n",
+        "  GROUP BY job_id\n",
+        "),\n",
+        "-- 1:1 cluster_id -> task run map (dedupe timeline period rows via GROUP BY)\n",
+        "task_compute AS (\n",
+        "  SELECT t.job_id, t.job_run_id, t.run_id AS task_run_id, t.task_key,\n",
+        "         cl.cluster_id,\n",
+        "         MIN(t.period_start_time) AS task_start,\n",
+        "         MAX(t.period_end_time)   AS task_end,\n",
+        "         MAX_BY(t.result_state, t.period_end_time) AS result_state\n",
+        "  FROM system.lakeflow.job_task_run_timeline t\n",
+        "  LATERAL VIEW explode(t.compute_ids) cl AS cluster_id\n",
+        "  WHERE t.period_start_time >= current_date() - 30\n",
+        "    AND t.job_id IN (SELECT job_id FROM sm_jobs)\n",
+        "  GROUP BY t.job_id, t.job_run_id, t.run_id, t.task_key, cl.cluster_id\n",
+        "),\n",
+        "-- price every JOBS usage record (classic + serverless) by SKU + cloud + time validity\n",
+        "usage_priced AS (\n",
+        "  SELECT\n",
+        "    u.usage_metadata.job_id      AS job_id,\n",
+        "    u.usage_metadata.job_run_id  AS job_run_id,\n",
+        "    u.usage_metadata.cluster_id  AS cluster_id,\n",
+        "    u.sku_name,\n",
+        "    u.usage_metadata.node_type   AS node_type,\n",
+        "    CASE WHEN u.usage_metadata.cluster_id IS NULL THEN 'serverless' ELSE 'classic' END AS compute_kind,\n",
+        "    u.usage_quantity             AS dbus,\n",
+        "    u.usage_quantity * COALESCE(lp.pricing.default, 0) AS cost_usd,\n",
+        "    u.usage_start_time, u.usage_end_time\n",
+        "  FROM system.billing.usage u\n",
+        "  LEFT JOIN system.billing.list_prices lp\n",
+        "    ON u.sku_name = lp.sku_name\n",
+        "   AND u.cloud    = lp.cloud\n",
+        "   AND u.usage_end_time >= lp.price_start_time\n",
+        "   AND u.usage_end_time <  COALESCE(lp.price_end_time, TIMESTAMP'2999-01-01')\n",
+        "  WHERE u.usage_date >= current_date() - 30\n",
+        "    AND u.billing_origin_product = 'JOBS'\n",
+        "    AND u.usage_metadata.job_id IN (SELECT job_id FROM sm_jobs)\n",
+        "),\n",
+        "-- latest cluster metadata per cluster_id (cluster type + worker counts)\n",
+        "clusters AS (\n",
+        "  SELECT cluster_id,\n",
+        "         MAX_BY(worker_node_type, change_time) AS worker_node_type,\n",
+        "         MAX_BY(driver_node_type, change_time) AS driver_node_type,\n",
+        "         MAX_BY(worker_count, change_time)     AS worker_count,\n",
+        "         MAX_BY(cluster_name, change_time)     AS cluster_name\n",
+        "  FROM system.compute.clusters\n",
+        "  GROUP BY cluster_id\n",
+        "),\n",
+        "-- CLASSIC: per-task-run attribution via cluster_id (true per-task grain)\n",
+        "classic AS (\n",
+        "  SELECT\n",
+        "    tc.job_id, tc.job_run_id, tc.task_run_id, tc.task_key,\n",
+        "    'task' AS attribution_grain, 'classic' AS compute_kind,\n",
+        "    MIN(up.usage_start_time) AS start_time,\n",
+        "    MAX(up.usage_end_time)   AS end_time,\n",
+        "    MAX(up.sku_name)         AS sku_name,\n",
+        "    COUNT(DISTINCT tc.cluster_id) AS num_clusters,\n",
+        "    MAX(c.worker_node_type)  AS worker_node_type,\n",
+        "    MAX(c.driver_node_type)  AS driver_node_type,\n",
+        "    MAX(c.worker_count)      AS worker_count,\n",
+        "    MAX(COALESCE(c.worker_node_type, up.node_type)) AS cluster_type,\n",
+        "    SUM(up.dbus)     AS dbus,\n",
+        "    SUM(up.cost_usd) AS cost_usd\n",
+        "  FROM task_compute tc\n",
+        "  JOIN usage_priced up ON up.cluster_id = tc.cluster_id AND up.compute_kind = 'classic'\n",
+        "  LEFT JOIN clusters c ON c.cluster_id = tc.cluster_id\n",
+        "  GROUP BY tc.job_id, tc.job_run_id, tc.task_run_id, tc.task_key\n",
+        "),\n",
+        "-- SERVERLESS: no cluster_id in usage -> cannot map to a task run.\n",
+        "-- Fall back to job-run grain (documented limitation).\n",
+        "serverless AS (\n",
+        "  SELECT\n",
+        "    up.job_id,\n",
+        "    up.job_run_id,\n",
+        "    CAST(NULL AS STRING) AS task_run_id,\n",
+        "    CAST(NULL AS STRING) AS task_key,\n",
+        "    'job_run (serverless)' AS attribution_grain, 'serverless' AS compute_kind,\n",
+        "    MIN(up.usage_start_time) AS start_time,\n",
+        "    MAX(up.usage_end_time)   AS end_time,\n",
+        "    MAX(up.sku_name)         AS sku_name,\n",
+        "    CAST(0 AS BIGINT)        AS num_clusters,\n",
+        "    CAST(NULL AS STRING)     AS worker_node_type,\n",
+        "    CAST(NULL AS STRING)     AS driver_node_type,\n",
+        "    CAST(NULL AS BIGINT)     AS worker_count,\n",
+        "    'serverless'             AS cluster_type,\n",
+        "    SUM(up.dbus)     AS dbus,\n",
+        "    SUM(up.cost_usd) AS cost_usd\n",
+        "  FROM usage_priced up\n",
+        "  WHERE up.compute_kind = 'serverless'\n",
+        "  GROUP BY up.job_id, up.job_run_id\n",
+        "),\n",
+        "unioned AS (\n",
+        "  SELECT * FROM classic\n",
+        "  UNION ALL\n",
+        "  SELECT * FROM serverless\n",
+        ")\n",
+        "SELECT\n",
+        "  j.job_name,\n",
+        "  COALESCE(u.task_key, '(serverless \u2014 job-run level)') AS task_name,\n",
+        "  u.task_run_id,\n",
+        "  u.job_run_id,\n",
+        "  u.start_time,\n",
+        "  u.end_time,\n",
+        "  u.attribution_grain,\n",
+        "  u.compute_kind,\n",
+        "  u.cluster_type,\n",
+        "  u.worker_node_type,\n",
+        "  u.driver_node_type,\n",
+        "  u.worker_count,\n",
+        "  u.num_clusters,\n",
+        "  u.sku_name,\n",
+        "  ROUND(u.dbus, 4)     AS dbus,\n",
+        "  ROUND(u.cost_usd, 4) AS cost_usd\n",
+        "FROM unioned u\n",
+        "JOIN sm_jobs j ON j.job_id = u.job_id\n",
+        "ORDER BY u.cost_usd DESC\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "cost_usage",
+      "displayName": "Cost & Usage",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Smart-Metering Cost & Usage \u2014 per execution (direct system-table queries)"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "subtitle",
+            "multilineTextboxSpec": {
+              "lines": [
+                "Per job-run / per task-run DBU and \\$ cost for the `smart-metering` jobs, queried live from `system.billing.usage` + `system.billing.list_prices` joined to `system.lakeflow.job_task_run_timeline` (cluster_id \u2192 task run) and `system.compute.clusters`. Classic jobs compute is attributed at TASK grain; serverless usage has no cluster_id and falls back to JOB-RUN grain. Window: last 30 days."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 6,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-cost",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(cost_usd)",
+                  "displayName": "Total Cost (USD)"
+                }
+              },
+              "frame": {
+                "title": "Total Cost (USD)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 3,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-dbus",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "sum(dbus)",
+                      "expression": "SUM(`dbus`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(dbus)",
+                  "displayName": "Total DBUs"
+                }
+              },
+              "frame": {
+                "title": "Total DBUs",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 3,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-execs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "count(task_run_id)",
+                      "expression": "COUNT(`task_run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(task_run_id)",
+                  "displayName": "Task Executions (classic)"
+                }
+              },
+              "frame": {
+                "title": "Task Executions (classic)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 3,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "hdr-breakdown",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Cost breakdown"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 6,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-by-job",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "job_name",
+                      "expression": "`job_name`"
+                    },
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "y": {
+                  "fieldName": "job_name",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Job"
+                },
+                "x": {
+                  "fieldName": "sum(cost_usd)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Cost (USD)"
+                }
+              },
+              "frame": {
+                "title": "Cost by job (USD)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 7,
+            "width": 3,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-by-cluster-type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "cluster_type",
+                      "expression": "`cluster_type`"
+                    },
+                    {
+                      "name": "compute_kind",
+                      "expression": "`compute_kind`"
+                    },
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "cluster_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Cluster / node type"
+                },
+                "y": {
+                  "fieldName": "sum(cost_usd)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Cost (USD)"
+                },
+                "color": {
+                  "fieldName": "compute_kind",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Compute"
+                }
+              },
+              "frame": {
+                "title": "Cost by cluster / node type (USD)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 7,
+            "width": 3,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-by-task",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "y": {
+                  "fieldName": "task_name",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Task"
+                },
+                "x": {
+                  "fieldName": "sum(cost_usd)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Cost (USD)"
+                }
+              },
+              "frame": {
+                "title": "Cost by task (USD)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 13,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "hdr-trend",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Cost trend over time"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 19,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "daily(start_time)",
+                      "expression": "DATE_TRUNC(\"DAY\", `start_time`)"
+                    },
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(start_time)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "sum(cost_usd)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Cost (USD)"
+                }
+              },
+              "frame": {
+                "title": "Daily cost (USD)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 20,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "hdr-detail",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Per-execution detail"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 25,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "per-execution-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "per_execution",
+                  "fields": [
+                    {
+                      "name": "job_name",
+                      "expression": "`job_name`"
+                    },
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "task_run_id",
+                      "expression": "`task_run_id`"
+                    },
+                    {
+                      "name": "job_run_id",
+                      "expression": "`job_run_id`"
+                    },
+                    {
+                      "name": "start_time",
+                      "expression": "`start_time`"
+                    },
+                    {
+                      "name": "attribution_grain",
+                      "expression": "`attribution_grain`"
+                    },
+                    {
+                      "name": "compute_kind",
+                      "expression": "`compute_kind`"
+                    },
+                    {
+                      "name": "cluster_type",
+                      "expression": "`cluster_type`"
+                    },
+                    {
+                      "name": "worker_node_type",
+                      "expression": "`worker_node_type`"
+                    },
+                    {
+                      "name": "worker_count",
+                      "expression": "`worker_count`"
+                    },
+                    {
+                      "name": "num_clusters",
+                      "expression": "`num_clusters`"
+                    },
+                    {
+                      "name": "sku_name",
+                      "expression": "`sku_name`"
+                    },
+                    {
+                      "name": "dbus",
+                      "expression": "`dbus`"
+                    },
+                    {
+                      "name": "cost_usd",
+                      "expression": "`cost_usd`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "job_name",
+                    "displayName": "Job name"
+                  },
+                  {
+                    "fieldName": "task_name",
+                    "displayName": "Task name"
+                  },
+                  {
+                    "fieldName": "task_run_id",
+                    "displayName": "Task run id"
+                  },
+                  {
+                    "fieldName": "job_run_id",
+                    "displayName": "Job run id"
+                  },
+                  {
+                    "fieldName": "start_time",
+                    "displayName": "Start time"
+                  },
+                  {
+                    "fieldName": "attribution_grain",
+                    "displayName": "Grain"
+                  },
+                  {
+                    "fieldName": "compute_kind",
+                    "displayName": "Compute"
+                  },
+                  {
+                    "fieldName": "cluster_type",
+                    "displayName": "Cluster / node type"
+                  },
+                  {
+                    "fieldName": "worker_node_type",
+                    "displayName": "Worker node"
+                  },
+                  {
+                    "fieldName": "worker_count",
+                    "displayName": "Workers"
+                  },
+                  {
+                    "fieldName": "num_clusters",
+                    "displayName": "# Clusters"
+                  },
+                  {
+                    "fieldName": "sku_name",
+                    "displayName": "SKU"
+                  },
+                  {
+                    "fieldName": "dbus",
+                    "displayName": "DBUs"
+                  },
+                  {
+                    "fieldName": "cost_usd",
+                    "displayName": "Cost (USD)"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Per-execution cost (job run \u00d7 task run)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 26,
+            "width": 6,
+            "height": 8
+          }
+        }
+      ]
+    }
+  ]
+}
