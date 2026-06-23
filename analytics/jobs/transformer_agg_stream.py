@@ -12,13 +12,30 @@ Design (mirrors the proven ``analytics.jobs.silver_stream`` pattern):
 
 * ``readStream.table(silver_table)`` tails the (append/upsert) Silver Delta
   table, so every new interval read flows through as it lands.
-* ``writeStream`` with ``foreachBatch`` runs the *proven aggregation* over each
-  micro-batch: the micro-batch is pulled to pandas (exactly like the batch job)
-  and fed to :func:`aggregate_microbatch`, which floors ``event_ts`` to the
-  5-minute bucket and then calls ``analytics.core.transformer.aggregate_transformers``
-  **verbatim** (imported read-only -- this job never edits ``core/transformer.py``).
-  So every (transformer_id, 5-min interval) rollup is computed by exactly the
-  logic the core unit tests cover.
+* ``writeStream`` with ``foreachBatch`` runs the aggregation over each
+  micro-batch **distributed in Spark** (NO driver ``toPandas`` / ``collect`` --
+  see the OOM note below): :func:`_aggregate_microbatch_spark` floors
+  ``event_ts`` to the 5-minute bucket and reproduces the *exact* per-(transformer,
+  5-min) roll-up of ``analytics.core.transformer.aggregate_transformers`` using
+  native Spark DataFrame ops (group-by sums / nunique / max, peak-derived rating,
+  load factor, overload + imbalance flags), so every output row matches the
+  batch/core logic. The per-meter phase-imbalance is the one numerically subtle
+  piece: it reuses the verbatim, unit-tested ``core.transformer.phase_imbalance``
+  via a scalar UDF, which runs *on the executors* (per row, fully distributed) --
+  it never collects the batch to the driver.
+
+* Driver-OOM history (the bug this module's streaming path was rewritten to fix):
+  the original sink did ``batch_df.select(...).toPandas()`` -- it pulled the ENTIRE
+  micro-batch onto the driver and aggregated it in pandas. The streams also read
+  their Delta source from version 0 with no rate limit, so the FIRST micro-batch
+  was the whole Silver backlog (~8B rows), which the driver ``toPandas`` tried to
+  materialize at once -> 64 GiB driver OOM -> FOREACH_BATCH_USER_FUNCTION_ERROR /
+  STREAM_FAILED (a bigger cluster does not help -- it is an unbounded driver
+  collect). The fix is two-fold: (1) bound each micro-batch with
+  ``maxFilesPerTrigger`` on the readStream so the v0 backlog is chunked, and
+  (2) do the aggregation distributed in Spark (this function). The pure-Python
+  :func:`aggregate_microbatch` / :func:`floor_event_ts_5min` are retained as the
+  offline reference the unit tests pin the Spark path against.
 * The aggregated rows are MERGE-upserted into ``gold_transformer_agg_live`` on
   the (transformer_id, event_ts) natural key: matched keys are overwritten,
   new keys inserted. Because Structured Streaming processes micro-batches in
@@ -29,11 +46,11 @@ Design (mirrors the proven ``analytics.jobs.silver_stream`` pattern):
   makes the sink effectively exactly-once.
 
 Why ``foreachBatch`` + MERGE rather than ``outputMode("complete")`` streaming
-aggregation: the roll-up reuses the pandas/numpy ``aggregate_transformers``
-(per-meter phase-imbalance over preserved per-phase current arrays, signed
-net-power sum, rating-from-peak), which has no Spark streaming-aggregation
-equivalent. Wrapping the proven transform in ``foreachBatch`` and folding the
-cross-batch keep-last into an idempotent MERGE is the correct pattern.
+aggregation: the roll-up needs a per-(transformer, 5-min) keep-last upsert into a
+growing Gold table plus a per-transformer rating derived from each batch's peak,
+which has no append/complete streaming-aggregation equivalent. Wrapping the
+distributed Spark transform in ``foreachBatch`` and folding the cross-batch
+keep-last into an idempotent MERGE is the correct pattern.
 
 Aggregation grain & semantics: each micro-batch is rolled up independently and
 keep-last-upserted, so a 5-minute bucket's meters are expected to land in one
@@ -209,6 +226,114 @@ def _ensure_gold_table(target_table: str, template) -> None:  # type: ignore[no-
     (template.limit(0).write.format("delta").mode("ignore").saveAsTable(target_table))
 
 
+def _aggregate_microbatch_spark(  # type: ignore[no-untyped-def]
+    batch_df,
+    *,
+    overload_fraction: float | None = None,
+    imbalance_threshold: float | None = None,
+):
+    """Distributed Spark equivalent of :func:`aggregate_microbatch` (NO driver collect).
+
+    Computes the same per-(transformer, 5-min) roll-up as the pure-Python
+    ``aggregate_microbatch`` -> ``core.transformer.aggregate_transformers``, but
+    entirely in Spark so the whole micro-batch is never pulled to the driver
+    (that ``toPandas`` collect was the driver-OOM root cause). Returns a Spark
+    DataFrame with exactly :data:`GOLD_TRANSFORMER_LOAD_COLUMNS`.
+
+    Exact-equivalence notes (kept 1:1 with the core/batch logic):
+
+    * 5-min floor: ``event_ts`` (ISO-8601 ``...Z`` string) is parsed to an absolute
+      instant, floored to a 300-second boundary in epoch seconds (timezone-
+      independent), and re-formatted as ``...Z``. ``run()`` pins the session
+      timezone to UTC so the re-format matches pandas
+      ``to_datetime(utc=True).dt.floor("5min").dt.strftime("%Y-%m-%dT%H:%M:%SZ")``.
+    * phase imbalance: the per-meter ``current_phase`` reduction is the verbatim,
+      unit-tested ``core.transformer.phase_imbalance`` invoked via a scalar UDF
+      (runs per-row on the executors -- distributed, never collected), then reduced
+      to the worst (max) per (transformer, 5-min) group, identical to the core's
+      ``groupby(...).agg(phase_imbalance_ratio=("_imbalance", "max"))``.
+    * rating: ``ratings_kva`` is always None on the streaming path (mirrors
+      ``aggregate_microbatch(ratings_kva=None)``), so every transformer's nameplate
+      is estimated from its observed peak apparent load over the whole micro-batch:
+      ``max(apparent_power_va)/1000 * RATING_HEADROOM`` -- the exact core formula.
+    * sums / nunique / first / load_factor / flags map 1:1 onto Spark
+      ``sum`` / ``countDistinct`` / ``first(ignorenulls=True)`` / the same
+      ``where(rating>0, kva/rating, 0)`` and ``>=`` threshold comparisons.
+
+    Equivalence caveat: pandas ``sum`` / ``max`` skip NaN whereas Spark orders NaN
+    as the largest value; Silver ``active_power_w`` / ``apparent_power_va`` are
+    clean numeric (non-NaN) in this contract, so the two agree. ``first`` is only
+    used for the topology keys, which are constant within a (transformer, 5-min)
+    group, so it is not order-sensitive.
+    """
+    from pyspark.sql import functions as F
+    from pyspark.sql.types import DoubleType
+
+    from analytics.core.transformer import (
+        DEFAULT_IMBALANCE_THRESHOLD,
+        DEFAULT_OVERLOAD_FRACTION,
+        GOLD_TRANSFORMER_LOAD_COLUMNS,
+        RATING_HEADROOM,
+        phase_imbalance,
+    )
+
+    if overload_fraction is None:
+        overload_fraction = DEFAULT_OVERLOAD_FRACTION
+    if imbalance_threshold is None:
+        imbalance_threshold = DEFAULT_IMBALANCE_THRESHOLD
+
+    df = batch_df.select(*_NEEDED_COLUMNS)
+
+    # 5-min floor: string -> absolute instant -> floor 300s (epoch, tz-independent)
+    # -> ISO "...Z". Session tz is UTC (set in run()) so the re-format is UTC.
+    epoch = F.unix_timestamp(F.to_timestamp("event_ts"))
+    floored_epoch = epoch - (epoch % F.lit(300))
+    df = df.withColumn(
+        "event_ts",
+        F.date_format(F.timestamp_seconds(floored_epoch), "yyyy-MM-dd'T'HH:mm:ss'Z'"),
+    )
+
+    # Per-meter phase imbalance via the verbatim core function (executor-side UDF;
+    # None array -> 0.0, matching phase_imbalance's <2-finite-values branch).
+    imbalance_udf = F.udf(
+        lambda arr: float(phase_imbalance(arr)) if arr is not None else 0.0, DoubleType()
+    )
+    df = df.withColumn("_imbalance", imbalance_udf(F.col("current_phase")))
+
+    # Per (transformer, 5-min) roll-up -- mirrors the core groupby.agg exactly.
+    agg = df.groupBy("transformer_id", "event_ts").agg(
+        F.first("feeder_id", ignorenulls=True).alias("feeder_id"),
+        F.first("substation_id", ignorenulls=True).alias("substation_id"),
+        F.first("region_id", ignorenulls=True).alias("region_id"),
+        F.countDistinct("meter_id").alias("n_meters"),
+        F.sum("active_power_w").alias("total_active_power_w"),
+        F.sum("apparent_power_va").alias("total_apparent_power_va"),
+        F.max("_imbalance").alias("phase_imbalance_ratio"),
+    )
+
+    # Per-transformer rating estimated from the batch's observed peak apparent load
+    # (ratings_kva override path is unused on the stream -> always the estimate).
+    rating = df.groupBy("transformer_id").agg(
+        (F.max("apparent_power_va") / F.lit(1000.0) * F.lit(RATING_HEADROOM)).alias("rating_kva")
+    )
+    agg = agg.join(rating, on="transformer_id", how="left")
+
+    apparent_kva = F.col("total_apparent_power_va") / F.lit(1000.0)
+    agg = (
+        agg.withColumn(
+            "load_factor",
+            F.when(F.col("rating_kva") > F.lit(0.0), apparent_kva / F.col("rating_kva")).otherwise(
+                F.lit(0.0)
+            ),
+        )
+        .withColumn("is_overloaded", F.col("load_factor") >= F.lit(overload_fraction))
+        .withColumn("phase_imbalance_pct", F.col("phase_imbalance_ratio") * F.lit(100.0))
+        .withColumn("is_imbalanced", F.col("phase_imbalance_ratio") >= F.lit(imbalance_threshold))
+    )
+
+    return agg.select(*GOLD_TRANSFORMER_LOAD_COLUMNS)
+
+
 def foreach_batch_upsert(  # type: ignore[no-untyped-def]
     batch_df,
     batch_id: int,
@@ -219,26 +344,23 @@ def foreach_batch_upsert(  # type: ignore[no-untyped-def]
 ) -> None:
     """foreachBatch sink: aggregate a Silver micro-batch and MERGE into Gold.
 
-    Pulls the needed Silver columns to pandas (as the batch job does), runs
-    :func:`aggregate_microbatch`, then upserts the per-(transformer, 5-min)
-    result into ``target_table`` keyed on :data:`MERGE_KEYS`. ``batch_id`` is
-    unused beyond logging hooks but kept in the signature to match the
-    foreachBatch contract. An empty / all-bad micro-batch yields no aggregated
-    rows and is skipped (no MERGE, no empty-frame schema inference).
+    Aggregates the micro-batch **distributed in Spark** via
+    :func:`_aggregate_microbatch_spark` (NO ``toPandas`` / ``collect`` of the
+    batch -- that driver collect was the OOM root cause), then keep-last upserts
+    the per-(transformer, 5-min) result into ``target_table`` keyed on
+    :data:`MERGE_KEYS`. ``batch_id`` is unused beyond logging hooks but kept in
+    the signature to match the foreachBatch contract. An empty micro-batch
+    produces an empty (correctly-typed) aggregate -- the table bootstrap still
+    has a schema and the MERGE is a no-op, so no special-casing is needed.
     """
     from delta.tables import DeltaTable
 
     spark = batch_df.sparkSession
-    pdf = batch_df.select(*_NEEDED_COLUMNS).toPandas()
-    gold = aggregate_microbatch(
-        pdf,
+    gold_sdf = _aggregate_microbatch_spark(
+        batch_df,
         overload_fraction=overload_fraction,
         imbalance_threshold=imbalance_threshold,
     )
-    if gold.empty:
-        return
-
-    gold_sdf = spark.createDataFrame(gold)
     # Reused twice (schema bootstrap + merge); cache so the build runs once.
     gold_sdf = gold_sdf.persist()
     try:
@@ -262,13 +384,32 @@ def run(config: TransformerAggStreamConfig) -> None:
 
     spark = get_or_create_spark("transformer_agg_live_stream")
 
+    # Pin the session timezone to UTC so the 5-min epoch floor + ISO re-format in
+    # _aggregate_microbatch_spark match the pandas reference (to_datetime(utc=True)).
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+    # maxFilesPerTrigger bounds each micro-batch to at most N Silver Delta files.
+    # WHY: the source is read from version 0 with no rate limit, so the FIRST
+    # micro-batch would otherwise be the entire Silver backlog (~8B rows) in one
+    # go -- the trigger that drove the driver OOM. Capping at 200 files chunks that
+    # backlog into many bounded micro-batches that drain over successive triggers
+    # (and bounds steady-state batch size too). 200 is a deliberately conservative
+    # value: at Delta's ~128 MB target file size that is ~tens of GB of input per
+    # trigger, comfortably handled distributed by this 8-worker r5d.2xlarge cluster
+    # while still draining the backlog quickly. Tune up if triggers run far under
+    # the cluster's capacity, or swap for maxBytesPerTrigger to bound by size.
+    #
     # skipChangeCommits: silver_interval is written by BOTH the stream_silver
     # foreachBatch MERGE (keep-last upsert) and the batch build_silver overwrite,
     # so it accrues non-append (update/overwrite) Delta commits. A plain Delta
     # streaming read THROWS on those ("Detected a data update"); this option tells
     # the read to tolerate (skip) change commits and process only newly appended
     # data -- the correct semantics for a live downstream aggregation.
-    stream = spark.readStream.option("skipChangeCommits", "true").table(config.silver_table)
+    stream = (
+        spark.readStream.option("maxFilesPerTrigger", 200)
+        .option("skipChangeCommits", "true")
+        .table(config.silver_table)
+    )
 
     writer = (
         stream.writeStream.outputMode("update")

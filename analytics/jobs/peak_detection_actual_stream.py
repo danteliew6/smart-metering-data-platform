@@ -17,10 +17,26 @@ Design (mirrors the proven ``analytics.jobs.transformer_agg_stream`` /
   a data update"); ``skipChangeCommits`` tells the read to tolerate (skip) change
   commits and process only newly appended aggregate rows -- the correct semantics
   for a live downstream peak tracker.
-* ``writeStream`` with ``foreachBatch`` pulls each micro-batch to pandas and
-  derives, per ``(transformer_id, day)``, the row with the maximum load metric
-  (default :data:`DEFAULT_PEAK_METRIC` = ``total_apparent_power_va``, the
-  thermal/overload view) together with the ``event_ts`` at which it occurred.
+* ``writeStream`` with ``foreachBatch`` derives, **distributed in Spark** (NO
+  driver ``toPandas`` / ``collect`` -- see the OOM note below), per
+  ``(transformer_id, day)``, the row with the maximum load metric (default
+  :data:`DEFAULT_PEAK_METRIC` = ``total_apparent_power_va``, the thermal/overload
+  view) together with the ``event_ts`` at which it occurred, via a
+  ``row_number()`` window (:func:`_peak_rows_spark`) that reproduces the exact
+  per-group max + earliest-``event_ts`` tie-break of the pure-Python
+  :func:`_peak_rows` reference.
+
+* Driver-OOM history (the bug this module's streaming path was rewritten to fix):
+  the original sink did ``batch_df.select(...).toPandas()`` -- it pulled the ENTIRE
+  micro-batch onto the driver. Combined with a Delta source read from version 0
+  with no rate limit, the FIRST micro-batch was the whole backlog, which the
+  driver ``toPandas`` tried to materialize at once -> driver OOM ->
+  FOREACH_BATCH_USER_FUNCTION_ERROR / STREAM_FAILED (a bigger cluster does not
+  help -- it is an unbounded driver collect). The fix is two-fold: (1) bound each
+  micro-batch with ``maxFilesPerTrigger`` on the readStream, and (2) derive the
+  peaks distributed in Spark (:func:`_peak_rows_spark`). The pure-Python
+  :func:`compute_transformer_peaks` / :func:`compute_feeder_peaks` are retained as
+  the offline reference the unit tests pin the Spark path against.
 * Those candidate peaks are MERGE-upserted into ``gold_peak_actual`` with a
   **keep-MAX** condition: a matched ``(transformer_id, day)`` key is overwritten
   only when the incoming candidate exceeds the stored peak
@@ -313,6 +329,55 @@ def upsert_keep_max(
     return pd.concat([survivors, applied], ignore_index=True)
 
 
+def _peak_rows_spark(  # type: ignore[no-untyped-def]
+    df,
+    *,
+    metric: str,
+    group_keys: list[str],
+    out_columns: list[str],
+    now: str,
+    carry_peak_transformer: bool,
+):
+    """Distributed Spark equivalent of :func:`_peak_rows` (NO driver collect).
+
+    Reduces aggregate rows to one running-max candidate per ``group_keys`` using a
+    ``row_number()`` window ordered by ``peak_value`` descending then ``peak_ts``
+    ascending -- the exact "max metric, earliest event_ts on ties" selection the
+    pure-Python ``_peak_rows`` does with ``sort_values(...).drop_duplicates(keep=
+    "first")``. ``day`` is derived from ``event_ts`` in UTC (session tz pinned to
+    UTC in ``run()``), matching ``_day_series``' ``to_datetime(utc=True)``.
+
+    Exact-equivalence caveat: on an exact ``(peak_value, peak_ts)`` tie within a
+    group the pure-Python path keeps whichever row sorted first (i.e. arbitrary
+    input order); here ties are broken deterministically on ``transformer_id`` so
+    the result is reproducible -- strictly better than the nondeterministic pandas
+    order. Such a tie cannot arise at the transformer level (one aggregate row per
+    ``(transformer_id, event_ts)`` => ``peak_ts`` is unique within a group); it is
+    only theoretically possible at the feeder level (two transformers at identical
+    load and instant).
+    """
+    from pyspark.sql import Window
+    from pyspark.sql import functions as F
+
+    base = (
+        df.withColumn("day", F.date_format(F.to_timestamp("event_ts"), "yyyy-MM-dd"))
+        .withColumn("peak_value", F.col(metric).cast("double"))
+        .withColumn("peak_ts", F.col("event_ts"))
+    )
+    if carry_peak_transformer:
+        base = base.withColumn("peak_transformer_id", F.col("transformer_id"))
+
+    window = Window.partitionBy(*group_keys).orderBy(
+        F.col("peak_value").desc(), F.col("peak_ts").asc(), F.col("transformer_id").asc()
+    )
+    peaks = (
+        base.withColumn("_rn", F.row_number().over(window))
+        .where(F.col("_rn") == 1)
+        .withColumn("updated_at", F.lit(now))
+    )
+    return peaks.select(*out_columns)
+
+
 def _ensure_peak_table(target_table: str, template) -> None:  # type: ignore[no-untyped-def]
     """Create ``target_table`` from the peak payload's schema if it does not exist.
 
@@ -325,38 +390,36 @@ def _ensure_peak_table(target_table: str, template) -> None:  # type: ignore[no-
 
 def _merge_keep_max(  # type: ignore[no-untyped-def]
     spark,
-    peaks: pd.DataFrame,
+    peaks_sdf,
     target_table: str,
     *,
     keys: tuple[str, ...],
 ) -> None:
-    """Keep-MAX MERGE the candidate ``peaks`` into ``target_table`` on ``keys``.
+    """Keep-MAX MERGE the candidate Spark DataFrame ``peaks_sdf`` into ``target_table``.
 
     Bootstraps the table on first write, then upserts: matched keys update only
-    when the incoming peak beats the stored one, new keys insert. An empty
-    candidate frame is a no-op (no MERGE, no empty-frame schema inference).
+    when the incoming peak beats the stored one, new keys insert. ``peaks_sdf`` is
+    a distributed Spark DataFrame (never collected to the driver); an empty
+    candidate is a harmless no-op (the bootstrap still carries the schema and the
+    MERGE matches/inserts nothing).
     """
     from delta.tables import DeltaTable
 
-    if peaks.empty:
-        return
-
-    sdf = spark.createDataFrame(peaks)
     # Reused twice (schema bootstrap + merge); cache so the build runs once.
-    sdf = sdf.persist()
+    peaks_sdf = peaks_sdf.persist()
     try:
-        _ensure_peak_table(target_table, sdf)
+        _ensure_peak_table(target_table, peaks_sdf)
         condition = " AND ".join(f"t.{k} = s.{k}" for k in keys)
         (
             DeltaTable.forName(spark, target_table)
             .alias("t")
-            .merge(sdf.alias("s"), condition)
+            .merge(peaks_sdf.alias("s"), condition)
             .whenMatchedUpdateAll(condition="s.peak_value > t.peak_value")
             .whenNotMatchedInsertAll()
             .execute()
         )
     finally:
-        sdf.unpersist()
+        peaks_sdf.unpersist()
 
 
 def foreach_batch_upsert(  # type: ignore[no-untyped-def]
@@ -371,26 +434,41 @@ def foreach_batch_upsert(  # type: ignore[no-untyped-def]
 ) -> None:
     """foreachBatch sink: derive actual-peak candidates and keep-MAX MERGE them.
 
-    Pulls the needed aggregate columns to pandas, computes the per-(transformer,
-    day) running-max candidates, and keep-MAX upserts them into ``peak_table``;
-    when ``enable_feeder_rollup`` is set, also maintains the per-(feeder, day)
-    rollup in ``feeder_table``. ``batch_id`` is unused beyond logging hooks but
-    kept in the signature to match the foreachBatch contract. ``now`` defaults to
-    the current UTC instant (the processing-time ``updated_at`` stamp); it is a
-    parameter so the sink is deterministic under test.
+    Computes the per-(transformer, day) running-max candidates **distributed in
+    Spark** via :func:`_peak_rows_spark` (NO ``toPandas`` / ``collect`` of the
+    batch -- that driver collect was the OOM root cause), and keep-MAX upserts them
+    into ``peak_table``; when ``enable_feeder_rollup`` is set, also maintains the
+    per-(feeder, day) rollup in ``feeder_table``. ``batch_id`` is unused beyond
+    logging hooks but kept in the signature to match the foreachBatch contract.
+    ``now`` defaults to the current UTC instant (the processing-time ``updated_at``
+    stamp); it is a parameter so the sink is deterministic under test.
     """
     from datetime import datetime, timezone
 
     spark = batch_df.sparkSession
-    pdf = batch_df.select(*_NEEDED_COLUMNS).toPandas()
+    agg = batch_df.select(*_NEEDED_COLUMNS)
     if now is None:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    tx_peaks = compute_transformer_peaks(pdf, metric=metric, now=now)
+    tx_peaks = _peak_rows_spark(
+        agg,
+        metric=metric,
+        group_keys=list(PEAK_KEYS),
+        out_columns=list(PEAK_ACTUAL_COLUMNS),
+        now=now,
+        carry_peak_transformer=False,
+    )
     _merge_keep_max(spark, tx_peaks, peak_table, keys=PEAK_KEYS)
 
     if enable_feeder_rollup:
-        feeder_peaks = compute_feeder_peaks(pdf, metric=metric, now=now)
+        feeder_peaks = _peak_rows_spark(
+            agg,
+            metric=metric,
+            group_keys=list(FEEDER_PEAK_KEYS),
+            out_columns=list(PEAK_ACTUAL_FEEDER_COLUMNS),
+            now=now,
+            carry_peak_transformer=True,
+        )
         _merge_keep_max(spark, feeder_peaks, feeder_table, keys=FEEDER_PEAK_KEYS)
 
 
@@ -400,13 +478,31 @@ def run(config: PeakDetectionActualConfig) -> None:
 
     spark = get_or_create_spark("peak_actual_stream")
 
+    # Pin the session timezone to UTC so the per-day derivation (event_ts -> day)
+    # in _peak_rows_spark matches the pandas reference (to_datetime(utc=True)).
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+    # maxFilesPerTrigger bounds each micro-batch to at most N source Delta files.
+    # WHY: the source is read from version 0 with no rate limit, so the FIRST
+    # micro-batch would otherwise be the entire gold_transformer_agg_live backlog
+    # in one go -- the unbounded read that drove the driver OOM. Capping at 200
+    # files chunks that backlog into bounded micro-batches that drain over
+    # successive triggers. 200 matches the upstream transformer_agg_stream cap and
+    # is conservative for this 4-worker r5d.2xlarge cluster (the live-aggregate
+    # source is far smaller per row than Silver); swap for maxBytesPerTrigger to
+    # bound by size instead.
+    #
     # skipChangeCommits: gold_transformer_agg_live is written by the upstream
     # transformer_agg_stream via a keep-last MERGE, so it accrues non-append
     # (update) Delta commits. A plain Delta streaming read THROWS on those
     # ("Detected a data update"); this option tells the read to tolerate (skip)
     # change commits and process only newly appended aggregate rows -- the correct
     # semantics for this live downstream peak tracker.
-    stream = spark.readStream.option("skipChangeCommits", "true").table(config.source_table)
+    stream = (
+        spark.readStream.option("maxFilesPerTrigger", 200)
+        .option("skipChangeCommits", "true")
+        .table(config.source_table)
+    )
 
     writer = (
         stream.writeStream.outputMode("update")
