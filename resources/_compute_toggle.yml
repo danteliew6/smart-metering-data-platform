@@ -209,6 +209,13 @@ variables:
         availability: ON_DEMAND
       spark_conf:
         spark.sql.shuffle.partitions: "1024"
+        # spark.task.cpus 8 caps concurrent tasks/node to 8 (64 vCPU / 8) so each
+        # applyInPandas Python worker gets ~1/8 of node RAM (~61 GB) instead of
+        # ~1/64 (~7.6 GB). The largest single feeder group (~20M rows / ~12-16 GB
+        # pandas) is indivisible under groupBy -- it can't be split by more workers
+        # or partitions -- so this per-worker RAM headroom is what actually clears
+        # the executor SIGKILL (code 137 OOM) during the voltage-correlation write.
+        spark.task.cpus: "8"
 
   # DEDICATED tier for score_site_forecast -- the 5-min seasonal forecaster that
   # reads a ~7-day lookback of silver_interval (~2B rows / ~1 TB) and WRITES
