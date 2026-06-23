@@ -192,8 +192,9 @@ variables:
   # correlation is shuffle- and CPU-heavy over the 8B-row silver, so it gets the
   # i3.16xlarge node (NVMe + cores) at a FIXED 6 workers (384 vCPU). Switched from
   # i3.4xlarge autoscale 4->12 to fewer-but-bigger nodes: a fixed 6 x i3.16xlarge
-  # holds ~the same peak compute as the old 12 x i3.4xlarge ceiling while consuming
-  # far fewer subnet IPs under concurrent runs (each node = one IP). Lighter than
+  # RAISES peak worker vCPU from 192 (old 12 x i3.4xlarge ceiling) to 384, while
+  # cutting worker IPs from up to 12 down to a fixed 6 (each node = one IP) -- fewer/
+  # bigger nodes to dodge subnet-IP exhaustion under concurrent runs. Lighter than
   # build_silver (bounded per group), heavier than the medium gold / ML tasks.
   classic_gold_topology_cluster:
     type: complex
