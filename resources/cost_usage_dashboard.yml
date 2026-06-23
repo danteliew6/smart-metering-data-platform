@@ -1,0 +1,27 @@
+# AI/BI (Lakeview) dashboard: per-execution COST & USAGE for the smart-metering jobs.
+#
+# Unlike the gold_cost_attribution_daily snapshot table (precomputed daily rollup
+# the app reads), this dashboard queries the system tables DIRECTLY so it shows
+# per job-run / per task-run DBU + $ cost with no intermediate ETL:
+#   * system.billing.usage          -- DBU quantity per usage record (job_id, job_run_id, cluster_id)
+#   * system.billing.list_prices    -- DBU -> USD ($/DBU) by SKU + cloud + price-validity window
+#   * system.lakeflow.jobs          -- job_id -> job name (scoped to '%smart-metering%')
+#   * system.lakeflow.job_task_run_timeline -- cluster_id (compute_ids[]) -> task run + task_key
+#   * system.compute.clusters       -- cluster_id -> node type + worker counts
+#
+# PER-TASK ATTRIBUTION: this project runs per-task `new_cluster` in classic mode,
+# so each usage.usage_metadata.cluster_id maps 1:1 to exactly one task run (verified
+# live: zero cluster_ids span >1 task run). Joining usage.cluster_id to the exploded
+# job_task_run_timeline.compute_ids therefore yields true per-task DBU + $ cost.
+# SERVERLESS usage carries no cluster_id, so it cannot be attributed below the job
+# run -- those rows fall back to JOB-RUN grain and are clearly labelled
+# (attribution_grain = 'job_run (serverless)').
+#
+# The dashboard SQL is embedded in the .lvdash.json dataset; every query was tested
+# green via the SQL statements API before this resource was committed.
+resources:
+  dashboards:
+    smart_metering_cost_usage:
+      display_name: "[${bundle.target}] smart-metering cost & usage (per execution)"
+      file_path: ../dashboards/smart_metering_cost_usage.lvdash.json
+      warehouse_id: ${var.warehouse_id}
