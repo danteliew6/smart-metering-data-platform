@@ -53,8 +53,9 @@
 #                                     full 28d / 8B-row native Spark groupBy transformer roll-up.
 #   * &gold_neutral_integrity_classic MEDIUM  i3.2xlarge autoscale 4->16 (32->128 vCPU) --
 #                                     full 28d scan but bounded per-meter applyInPandas scoring.
-#   * &gold_topology_classic          HEAVY   i3.4xlarge autoscale 4->12 (64->192 vCPU) --
-#                                     gold_grid_topology only (voltage-correlation matrices).
+#   * &gold_topology_classic          HEAVY   i3.16xlarge fixed 6 workers (384 vCPU) --
+#                                     gold_grid_topology only (voltage-correlation matrices);
+#                                     fewer/bigger nodes cut subnet-IP use under concurrency.
 #   * &site_forecast_classic          DEDICATED i3.4xlarge autoscale 4->12 (64->192 vCPU) --
 #                                     score_site_forecast only (read ~2B silver + write ~288M
 #                                     forecast rows; shuffle.partitions 1024).
@@ -189,19 +190,20 @@ variables:
   # HEAVY tier for gold_grid_topology -- the per-feeder voltage-correlation matrices.
   # Even capped at O(2000^2) per (region, substation, feeder) group, the cross-meter
   # correlation is shuffle- and CPU-heavy over the 8B-row silver, so it gets the
-  # i3.4xlarge node (NVMe + cores) and autoscales 4->12 (64->192 vCPU). Lighter than
+  # i3.16xlarge node (NVMe + cores) at a FIXED 6 workers (384 vCPU). Switched from
+  # i3.4xlarge autoscale 4->12 to fewer-but-bigger nodes: a fixed 6 x i3.16xlarge
+  # holds ~the same peak compute as the old 12 x i3.4xlarge ceiling while consuming
+  # far fewer subnet IPs under concurrent runs (each node = one IP). Lighter than
   # build_silver (bounded per group), heavier than the medium gold / ML tasks.
   classic_gold_topology_cluster:
     type: complex
-    description: "HEAVY classic tier for gold_grid_topology (voltage-correlation over 8B-row silver): i3.4xlarge, autoscale 4->12, SINGLE_USER, ON_DEMAND no spot."
+    description: "HEAVY classic tier for gold_grid_topology (voltage-correlation over 8B-row silver): i3.16xlarge, fixed 6 workers, SINGLE_USER, ON_DEMAND no spot."
     default: &gold_topology_classic
       data_security_mode: SINGLE_USER
       single_user_name: ${workspace.current_user.userName}
       spark_version: "15.4.x-scala2.12"
-      node_type_id: "i3.4xlarge"
-      autoscale:
-        min_workers: 4
-        max_workers: 12
+      node_type_id: "i3.16xlarge"
+      num_workers: 6
       aws_attributes:
         availability: ON_DEMAND
       spark_conf:
